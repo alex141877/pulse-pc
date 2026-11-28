@@ -71,6 +71,11 @@ function drawCoordinator() {
       const host=cfg.peers.find(p=>p.url===r.owner);
       const condition={cpu:'CPU ≥ '+cfg.threshold+' %',critical:'État critique',offline:'Perte de signal'}[cfg.trigger];
       box.append(el('strong',cfg.name),el('p',condition+' pendant '+cfg.minutes+' min · '+host.name),el('p',r.message));
+      if (cfg.backupInterval) {
+        box.append(el('p',r.checkpoint?.message || 'Première sauvegarde en attente.','muted'));
+        if (r.checkpoint?.completed) box.append(el('small','Dernière publication · ' +
+          new Date(r.checkpoint.completed * 1000).toLocaleString('fr-FR')));
+      }
       box.append(button('Retirer la règle',async()=>{
         if (!confirm('Arrêter la surveillance de cette application ?')) return;
         try {await api(pc,'/api/coordinator',{remove:r.id});await refreshCoordinator(true);} catch(e){window.alert(e.message);}
@@ -108,6 +113,10 @@ function coordinatorEditor(coordinator) {
   backup.placeholder='Ex. monde-minecraft';backup.pattern='[a-z0-9_-]{1,80}';
   field(form,'Identifiant de sauvegarde B2 (facultatif)',backup);
   const maxAge=number(form,'Âge maximal de la sauvegarde (minutes)',1440,10080);
+  const interval=number(form,'Sauvegarde automatique toutes les X minutes (0 = désactivée)',0,10080);
+  interval.min=0;
+  interval.disabled = state.get(coordinator.id)?.data?.apiVersion < 8;
+  if (interval.disabled) form.append(el('p','Mets à jour l’agent du coordinateur pour les sauvegardes périodiques.','muted'));
   const rows=[];
   for(const pc of pcs.filter(p=>p.inTopology && p.control)){
     const section=el('div',undefined,'panel'),program=el('select');
@@ -130,7 +139,7 @@ function coordinatorEditor(coordinator) {
     submit.disabled=true;
     try{
       await api(coordinator,'/api/coordinator',{name:name.value,trigger:trigger.value,minutes:minutes.valueAsNumber,
-        threshold:threshold.valueAsNumber,mode:mode.value,backup:backup.value.trim(),maxAge:maxAge.valueAsNumber,peers});
+        threshold:threshold.valueAsNumber,mode:mode.value,backup:backup.value.trim(),maxAge:maxAge.valueAsNumber,backupInterval:interval.valueAsNumber,peers});
       q('#program-dialog').close();await refreshCoordinator(true);
     }catch(e){error.textContent=e.message;}finally{submit.disabled=false;}
   };

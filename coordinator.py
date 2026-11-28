@@ -44,6 +44,7 @@ class Coordinator:
     def connect(self):
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
+        db.execute("CREATE TABLE IF NOT EXISTS checkpoints (rule INTEGER PRIMARY KEY, job TEXT, completed INTEGER, message TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS transfers (rule INTEGER PRIMARY KEY, target TEXT, job TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY, config TEXT, owner TEXT, phase TEXT, message TEXT)")
         return db
@@ -53,7 +54,8 @@ class Coordinator:
             rules = []
             for row in db.execute("SELECT * FROM rules ORDER BY id"):
                 cfg = json.loads(row["config"])
-                rules.append({**dict(row), "config": {**cfg, "peers": [
+                checkpoint = db.execute("SELECT completed,message FROM checkpoints WHERE rule=?", (row["id"],)).fetchone()
+                rules.append({**dict(row), "checkpoint": dict(checkpoint) if checkpoint else None, "config": {**cfg, "peers": [
                     {k:p[k] for k in ("name","url","program")} for p in cfg["peers"]]}})
             return {"rules": rules, "storage": self.storage}
 
@@ -61,6 +63,7 @@ class Coordinator:
         with self.lock, closing(self.connect()) as db, db:
             if data.get("remove") is not None:
                 db.execute("DELETE FROM rules WHERE id=?", (int(data["remove"]),))
+                db.execute("DELETE FROM checkpoints WHERE rule=?", (int(data["remove"]),))
                 db.execute("DELETE FROM transfers WHERE rule=?", (int(data["remove"]),))
                 self.since.pop(int(data["remove"]), None)
                 return
@@ -89,9 +92,39 @@ class Coordinator:
             key, age = data.get("backup",""), data.get("maxAge",1440)
             if not isinstance(key,str) or (key and not re.fullmatch(r"[a-z0-9_-]{1,80}",key)) or type(age)!=int or not 1<=age<=10080:
                 raise ValueError("Paramètres de sauvegarde invalides.")
-            cfg = dict(backup=key, maxAge=age, name=name.strip(), peers=peers, minutes=minutes, threshold=threshold, trigger=trigger, mode=mode)
+            interval = data.get("backupInterval", 0)
+            if type(interval) is not int or interval < 0 or interval > age or (interval and not key):
+                raise ValueError("L’intervalle de sauvegarde doit être inférieur ou égal à l’âge maximal.")
+            if key and any(json.loads(row[0]).get("backup") == key for row in db.execute("SELECT config FROM rules")):
+                raise ValueError("Cette sauvegarde est déjà utilisée par une autre règle.")
+            cfg = dict(backupInterval=interval, backup=key, maxAge=age, name=name.strip(), peers=peers, minutes=minutes, threshold=threshold, trigger=trigger, mode=mode)
             db.execute("INSERT INTO rules(config,owner,phase,message) VALUES(?,?,?,?)",
                        (json.dumps(cfg),peers[0]["url"],"watch","En attente des mesures."))
+
+    def checkpoint(self, db, row, cfg, source, snapshot):
+        key = row["id"]
+        previous = db.execute("SELECT * FROM checkpoints WHERE rule=?", (key,)).fetchone()
+        now = int(time.time())
+        completed = previous["completed"] if previous else None
+        job = previous["job"] if previous else None
+        if not job and completed and now - completed < cfg["backupInterval"] * 60:
+            return
+        job = job or uuid.uuid4().hex
+
+        def write(active_job, finished, message):
+            with db:
+                db.execute("INSERT OR REPLACE INTO checkpoints VALUES(?,?,?,?)", (key,active_job,finished,message))
+
+        write(job, completed, "Sauvegarde périodique en cours.")
+        try:
+            status = snapshot(source,"checkpoint",job)
+        except (OSError, ValueError, KeyError):
+            write(job, completed, "Sauvegarde périodique indisponible. Nouvelle tentative prévue.")
+            return
+        if status == "done":
+            write(None, now, "Sauvegarde publiée dans Backblaze.")
+        elif status == "failed":
+            write(None, completed, "Échec de la sauvegarde. La dernière archive publiée reste disponible.")
 
     def tick(self, db, row):
         cfg, owner, key = json.loads(row["config"]), row["owner"], row["id"]
@@ -103,6 +136,8 @@ class Coordinator:
                 db.execute("UPDATE rules SET owner=?,phase=?,message=? WHERE id=?", (host,phase,message,key))
         if row["phase"] == "starting":
             if obs and obs[1] == "on":
+                with db:
+                    db.execute("UPDATE checkpoints SET job=NULL WHERE rule=?", (key,))
                 update("Relais confirmé sur " + source["name"])
             return
         def snapshot(peer,operation,job,check=False):
@@ -139,6 +174,8 @@ class Coordinator:
         if row["phase"] == "watch":
             if not hit:
                 self.since.pop(key,None)
+                if obs and obs[1] == "on" and cfg.get("backupInterval"):
+                    self.checkpoint(db,row,cfg,source,snapshot)
                 update("Surveillance active." if obs else "Signal indisponible.")
                 return
             started, previous = self.since.get(key,(now,now))

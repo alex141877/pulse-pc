@@ -20,7 +20,7 @@ class Snapshots:
 
     def request(self,data):
         job,operation,program = [data.get(k) for k in ("job","operation","program")]
-        if not isinstance(job,str) or not re.fullmatch(r"[0-9a-f]{32}",job) or operation not in ("publish","restore") or not isinstance(program,str):
+        if not isinstance(job,str) or not re.fullmatch(r"[0-9a-f]{32}",job) or operation not in ("publish","restore","checkpoint") or not isinstance(program,str):
             raise ValueError("Demande de sauvegarde invalide.")
         with self.lock:
             if job in self.jobs:
@@ -43,19 +43,26 @@ class Snapshots:
             max_age = data.get("maxAge",1440)
             if type(max_age)!=int or not 1<=max_age<=10080:
                 raise ValueError("Âge maximal invalide.")
+            command = config.get("checkpoint")
+            if operation == "checkpoint" and (
+                not isinstance(command, list) or not command or
+                not all(isinstance(arg, str) and "\0" not in arg for arg in command) or
+                not Path(command[0]).is_absolute()
+            ):
+                raise ValueError("Configure la commande de sauvegarde à chaud sur ce participant.")
             if data.get("check") is True:
                 return {"state":"ready"}
             self.busy.add(program)
             self.jobs[job]=(program,operation,"pending")
-            threading.Thread(target=self.execute,args=(job,operation,program,directory,account,key,bucket,max_age),daemon=True).start()
+            threading.Thread(target=self.execute,args=(job,operation,program,directory,account,key,bucket,max_age,command),daemon=True).start()
             return {"state":"pending"}
 
-    def execute(self,job,operation,program,directory,account,key,bucket,max_age):
+    def execute(self,job,operation,program,directory,account,key,bucket,max_age,command):
         result="failed"
         def stopped():
             return any(p["id"]==program and p["state"]=="off" for p in self.programs.statuses())
         try:
-            if not stopped():
+            if operation != "checkpoint" and not stopped():
                 raise ValueError()
             remote = bucket+"/pulsepc/"+key+"/latest.tar.gz"
             rclone=["/usr/bin/rclone","--config",str(self.etc/"rclone.conf"),"copyto","--checksum","--"]
@@ -63,7 +70,14 @@ class Snapshots:
             user_opts=dict(user=account.pw_uid,group=account.pw_gid,extra_groups=[],timeout=7200,check=True)
             with tempfile.TemporaryDirectory(dir=self.state) as temp:
                 archive=Path(temp)/"archive"
-                if operation=="publish":
+                if operation == "checkpoint":
+                    if not any(p["id"] == program and p["state"] == "on" for p in self.programs.statuses()):
+                        raise ValueError()
+                    with archive.open("wb") as out:
+                        subprocess.run(command,cwd=directory,stdin=subprocess.DEVNULL,stdout=out,**user_opts)
+                    subprocess.run(["/usr/bin/tar","-tzf",str(archive)],stdout=subprocess.DEVNULL,check=True,timeout=7200)
+                    subprocess.run([*rclone,str(archive),remote],check=True,timeout=7200)
+                elif operation=="publish":
                     with archive.open("wb") as out:
                         subprocess.run(["/usr/bin/tar","-czf","-","-C",str(directory),"."],stdout=out,**user_opts)
                     if not stopped(): raise ValueError()
@@ -86,7 +100,7 @@ class Snapshots:
                         if exchange(-100,os.fsencode(stage),-100,os.fsencode(directory),2):
                             raise OSError(ctypes.get_errno(),"Échange des répertoires impossible")
             result="done"
-        except (OSError,ValueError,subprocess.SubprocessError,AttributeError):
+        except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError,AttributeError):
             pass
         finally:
             with self.lock:
