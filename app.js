@@ -339,22 +339,26 @@ function renderTopologyPanel() {
     list.append(el('p',message,'muted'));
   }
   const appStates = {...programLabels,on:'En cours d’exécution',off:'Arrêtée'};
-  for (const program of items) {
-    const row = el('article',undefined,'topology-app');
-    const frame = el('span',undefined,'app-symbol');
-    frame.append(programIcon(program));
-    const text = el('div');
-    const current = online ? program.state : 'unknown';
-    const assigned = coordinatorAssigned(pc,program);
-    const status = el('small',undefined,assigned ? 'green' : 'muted');
-    status.append(el('span',undefined,'dot'),document.createTextNode((appStates[current] || 'Indisponible') + (assigned ? ' · Relais DB' : '')));
-    text.append(el('strong',program.name),status);
-    const gear = button('',()=>programEditor(pc,program.id),'gear');
-    gear.className = 'topology-gear';
-    gear.disabled = !canEdit;
-    gear.setAttribute('aria-label','Paramètres de ' + program.name);
-    row.append(frame,text,gear);
-    list.append(row);
+  for (const [group, programs] of groupPrograms(items)) {
+    const section = group ? programGroup(group, programs.length, false, 'nodes:' + pc.id) : list;
+    if (group) list.append(section);
+    for (const program of programs) {
+      const row = el('article',undefined,'topology-app');
+      const frame = el('span',undefined,'app-symbol');
+      frame.append(programIcon(program));
+      const text = el('div');
+      const current = online ? program.state : 'unknown';
+      const assigned = coordinatorAssigned(pc,program);
+      const status = el('small',undefined,assigned ? 'green' : 'muted');
+      status.append(el('span',undefined,'dot'),document.createTextNode((appStates[current] || 'Indisponible') + (assigned ? ' · Relais DB' : '')));
+      text.append(el('strong',program.name),status);
+      const gear = button('',()=>programEditor(pc,program.id),'gear');
+      gear.className = 'topology-gear';
+      gear.disabled = !canEdit;
+      gear.setAttribute('aria-label','Paramètres de ' + program.name);
+      row.append(frame,text,gear);
+      section.append(row);
+    }
   }
   panel.hidden = false;
 }
@@ -652,6 +656,26 @@ function field(parent,labelText,input) {
   parent.append(label);
   return label;
 }
+function groupPrograms(entries) {
+  const groups = new Map();
+  for (const entry of entries) {
+    const group = entry.group || '';
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(entry);
+  }
+  return [...groups].sort(([a],[b]) => a.localeCompare(b, 'fr'));
+}
+const programGroupExpansion = new Map();
+function programGroup(name, count, open, context) {
+  const group = el('details',undefined,'program-group');
+  const key = JSON.stringify([context,name]);
+  group.open = programGroupExpansion.get(key) ?? open;
+  if (context) group.ontoggle = () => {
+    if (group.isConnected) programGroupExpansion.set(key,group.open);
+  };
+  group.append(el('summary',name + ' · ' + count));
+  return group;
+}
 function programEditor(pc, id) {
   withProgramConfig(pc,id ? 'Modifier le programme' : 'Ajouter un programme',(body,config)=>{
     const existing = config.programs.find(entry=>entry.id === id);
@@ -662,6 +686,17 @@ function programEditor(pc, id) {
     name.required=true;
     name.value=existing?.name || '';
     field(form,'Nom à afficher',name);
+    const group = el('input');
+    group.maxLength = 60;
+    group.value = existing?.group || '';
+    if (state.get(pc.id)?.data?.apiVersion >= 7) {
+      group.setAttribute('list','program-group-names');
+      const names = el('datalist');
+      names.id = 'program-group-names';
+      for (const [title] of groupPrograms(config.programs)) if (title) names.append(new Option(title,title));
+      field(form,'Groupe (facultatif)',group);
+      form.append(names);
+    }
     const kind = el('select');
     for (const [key,label] of Object.entries({systemd:'Service Debian (systemd)',docker:'Conteneur Docker',custom:'Commandes personnalisées'})) {
       kind.add(new Option(label,key));
@@ -731,6 +766,7 @@ function programEditor(pc, id) {
       save.disabled=true;
       error.textContent='';
       const entry = {id:existing?.id || 'p-' + crypto.randomUUID(),name:name.value.trim(),kind:kind.value,note:note.value.trim()};
+      if (group.value.trim()) entry.group = group.value.trim();
       if (entry.kind === 'custom') for (const [operation, select] of Object.entries(selectors)) entry[operation]=select.value;
       else entry.target=target.value.trim();
       const programs=existing ? config.programs.map(item=>item.id===id ? entry : item) : [...config.programs,entry];
@@ -755,19 +791,51 @@ function removeProgram(pc,id) {
     body.append(el('p','Retirer « ' + entry.name + ' » de la liste PulsePC ? Le programme conserve son état.'),error,actions);
   });
 }
+function editProgramGroup(pc, current = '') {
+  withProgramConfig(pc,current ? 'Modifier le groupe' : 'Créer un groupe',(body,config)=>{
+    const {form,error} = setupForm(body);
+    const name = el('input');
+    Object.assign(name,{required:true,maxLength:60,value:current});
+    field(form,'Nom du groupe',name);
+    const controls = checklist(form,config.programs,entry=>!!current && entry.group===current);
+    const save = el('button','Enregistrer','primary');
+    save.type='submit';
+    form.append(error,dialogCloseButton(),save);
+    form.onsubmit=async event=>{
+      event.preventDefault();
+      const group=name.value.trim();
+      const selected=new Set(controls.filter(item=>item.input.checked).map(item=>item.entry.id));
+      if (!group || (!current && !selected.size)) {error.textContent='Indique un nom et coche au moins un programme.';return;}
+      const programs=config.programs.map(entry=>{
+        if (selected.has(entry.id)) return {...entry,group};
+        if (current && entry.group===current) return {...entry,group:''};
+        return entry;
+      });
+      save.disabled=true;
+      try {await savePrograms(pc,config,programs);}
+      catch (failure) {error.textContent=failure.message;save.disabled=false;}
+    };
+  });
+}
 function checklist(container,entries,defaultChecked) {
   const list=el('div',undefined,'program-checklist');
-  const controls=entries.map(entry=>{
-    const input=el('input');
-    input.type='checkbox';
-    input.checked=defaultChecked(entry);
-    const label=el('label',undefined,'program-check');
-    const identity=el('span');
-    identity.append(el('strong',entry.name),el('small',entry.detail || entry.kind));
-    label.append(input,identity);
-    list.append(label);
-    return {input,entry};
-  });
+  const controls=[];
+  for (const [group, members] of groupPrograms(entries)) {
+    const section = group ? programGroup(group,members.length,false) : list;
+    if (group) list.append(section);
+    for (const entry of members) {
+      const input=el('input');
+      input.type='checkbox';
+      input.checked=defaultChecked(entry);
+      const label=el('label',undefined,'program-check');
+      const identity=el('span');
+      identity.append(el('strong',entry.name),el('small',entry.detail || entry.kind));
+      label.dataset.group = group;
+      label.append(input,identity);
+      section.append(label);
+      controls.push({input,entry});
+    }
+  }
   container.append(list);
   return controls;
 }
@@ -775,7 +843,7 @@ function exportPrograms(pc) {
   withProgramConfig(pc,'Exporter des programmes',(body,config)=>{
     if (!config.programs.length) {body.append(el('p','La liste de ce PC est vide.'),dialogCloseButton());return;}
     body.append(el('p','Coche les programmes à inclure.','muted'));
-    const controls=checklist(body,config.programs,()=>true);
+    const controls=checklist(body,config.programs,()=>false);
     const feedback=el('p',undefined,'program-dialog-error');
     const copy=button('Copier le JSON',async()=>{
       try {await navigator.clipboard.writeText(json());feedback.textContent='Copié.';}
@@ -798,12 +866,24 @@ function exportPrograms(pc) {
     const json=()=>JSON.stringify({format:'pulsepc-programs',version:1,programs:controls.filter(item=>item.input.checked).map(item=>item.entry)},null,2);
     function refreshSelection() {
       copy.disabled=download.disabled=!controls.some(item=>item.input.checked);
+      for (const group of body.querySelectorAll('.program-group')) {
+        const inputs=[...group.querySelectorAll('input')];
+        group.querySelector('summary').textContent=inputs[0].closest('label').dataset.group + ' · ' +
+          inputs.filter(input=>input.checked).length + '/' + inputs.length;
+      }
+      selectAll.textContent=controls.every(item=>item.input.checked) ? 'Tout désélectionner' : 'Tout sélectionner';
       output.hidden=true;
     }
     for (const item of controls) item.input.onchange=refreshSelection;
     const actions=el('div',undefined,'actions');
-    actions.append(dialogCloseButton(),copy,download);
+    const selectAll=button('Tout sélectionner',()=>{
+      const all=controls.every(item=>item.input.checked);
+      for (const item of controls) item.input.checked=!all;
+      refreshSelection();
+    });
+    actions.append(dialogCloseButton(),selectAll,copy,download);
     body.append(output,feedback,actions);
+    refreshSelection();
   });
 }
 function parsePrograms(text) {
@@ -819,6 +899,12 @@ function parsePrograms(text) {
         || !['systemd','docker','custom'].includes(entry.kind)) throw Error('Un programme du fichier est invalide.');
     ids.add(entry.id);
     const data={id:entry.id,name:entry.name,kind:entry.kind,note:typeof entry.note === 'string' ? entry.note : ''};
+    if (entry.group !== undefined) {
+      if (typeof entry.group !== 'string' || entry.group.length > 60 || /[\x00-\x1f\x7f]/.test(entry.group)) {
+        throw Error('Nom de groupe invalide.');
+      }
+      if (entry.group.trim()) data.group=entry.group.trim();
+    }
     if (entry.kind === 'custom') {
       for (const operation of ['start','stop','status']) {
         if (typeof entry[operation] !== 'string' || !idPattern.test(entry[operation])) throw Error('Profil personnalisé invalide.');
@@ -845,6 +931,11 @@ function importPrograms(pc) {
     error.setAttribute('role','alert');
     const save=button('Importer la sélection',async()=>{
       save.disabled=true;
+      if (state.get(pc.id)?.data?.apiVersion < 7 && controls.some(item=>item.input.checked && item.entry.group)) {
+        error.textContent='Mets à jour l’agent Debian pour importer les groupes.';
+        save.disabled=false;
+        return;
+      }
       const result=new Map(config.programs.map(entry=>[entry.id,entry]));
       for (const item of controls.filter(item=>item.input.checked)) {
         const {detail,...entry}=item.entry;
@@ -903,6 +994,9 @@ function renderPrograms(content, pc, record) {
     const add=button('Ajouter un programme',()=>programEditor(pc),'plus');
     add.className='primary';
     actions.append(add,button('Importer',()=>importPrograms(pc)),button('Exporter',()=>exportPrograms(pc)));
+    if (record.data.apiVersion >= 7 && record.programs?.items?.length) {
+      actions.insertBefore(button('Créer un groupe',()=>editProgramGroup(pc),'plus'),add.nextSibling);
+    }
     toolbar.append(actions);
   }
   panel.append(toolbar);
@@ -918,24 +1012,31 @@ function renderPrograms(content, pc, record) {
     panel.append(el('p','Aucun programme configuré pour ce PC.','muted'));
   } else {
     if (!pc.control) panel.append(el('p','Ajoute un jeton d’appairage avec les droits de commande pour démarrer ou arrêter les programmes.','muted'));
-    for (const program of record.programs.items) {
-      const row = el('div',undefined,'program-row program-' + program.state);
-      const identity = el('div',undefined,'program-name');
-      const info = el('div');
-      const type = {docker:'Docker',systemd:'Service Debian',custom:'Commandes personnalisées'};
-      info.append(el('strong',program.name),el('small',type[program.kind] || program.kind));
-      if (program.note) info.append(el('small',program.note));
-      identity.append(icon('apps'),info);
-      const pending = programActions.has(pc.id + ':' + program.id);
-      const toggle = button(program.state === 'on' ? 'Arrêter' : 'Démarrer',()=>toggleProgram(pc,program));
-      toggle.disabled = !pc.control || pending || !['on','off'].includes(program.state);
-      const status = el('span',pending ? 'En cours' : programLabels[program.state] || 'Indisponible','program-status');
-      const controls=el('div',undefined,'actions program-controls');
-      controls.append(toggle);
-      if (editable) controls.append(button('Modifier',()=>programEditor(pc,program.id),'gear'),
-        button('Retirer',()=>removeProgram(pc,program.id),'trash'));
-      row.append(identity,status,controls);
-      panel.append(row);
+    for (const [group, programs] of groupPrograms(record.programs.items)) {
+      const section = group ? programGroup(group,programs.length,true,'detail:' + pc.id) : panel;
+      if (group) {
+        if (editable) section.append(button('Modifier le groupe',()=>editProgramGroup(pc,group),'gear'));
+        panel.append(section);
+      }
+      for (const program of programs) {
+        const row = el('div',undefined,'program-row program-' + program.state);
+        const identity = el('div',undefined,'program-name');
+        const info = el('div');
+        const type = {docker:'Docker',systemd:'Service Debian',custom:'Commandes personnalisées'};
+        info.append(el('strong',program.name),el('small',type[program.kind] || program.kind));
+        if (program.note) info.append(el('small',program.note));
+        identity.append(icon('apps'),info);
+        const pending = programActions.has(pc.id + ':' + program.id);
+        const toggle = button(program.state === 'on' ? 'Arrêter' : 'Démarrer',()=>toggleProgram(pc,program));
+        toggle.disabled = !pc.control || pending || !['on','off'].includes(program.state);
+        const status = el('span',pending ? 'En cours' : programLabels[program.state] || 'Indisponible','program-status');
+        const controls=el('div',undefined,'actions program-controls');
+        controls.append(toggle);
+        if (editable) controls.append(button('Modifier',()=>programEditor(pc,program.id),'gear'),
+          button('Retirer',()=>removeProgram(pc,program.id),'trash'));
+        row.append(identity,status,controls);
+        section.append(row);
+      }
     }
   }
   content.append(panel);

@@ -41,8 +41,13 @@ def normalize(entry):
         raise ValueError("Le nom doit contenir entre 1 et 80 caractères.")
     if not isinstance(note, str) or len(note) > 300:
         raise ValueError("La note est limitée à 300 caractères.")
+    group = entry.get("group", "")
+    if not isinstance(group, str) or len(group) > 60 or not all(char.isprintable() for char in group):
+        raise ValueError("Le nom du groupe est limité à 60 caractères sur une ligne.")
     kind = entry.get("kind")
     normalized = {"id": entry["id"], "name": name.strip(), "kind": kind, "note": note.strip()}
+    if group.strip():
+        normalized["group"] = group.strip()
     if kind == "custom":
         for action in OPERATIONS:
             value = entry.get(action)
@@ -193,7 +198,7 @@ class ProgramRegistry:
 
         with ThreadPoolExecutor(max_workers=16) as workers:
             return [{"id": entry["id"], "name": entry["name"], "kind": entry["kind"], "note": entry["note"],
-                     "state": current} for entry, current in zip(entries, workers.map(state, entries))]
+                     "state": current, "group": entry.get("group", "")} for entry, current in zip(entries, workers.map(state, entries))]
 
     def change(self, key, operation):
         with self.lock:

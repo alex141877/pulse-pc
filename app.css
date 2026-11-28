@@ -121,3 +121,7 @@ textarea{width:100%;resize:vertical;font:inherit;color:inherit;border:1px solid 
 @media(max-width:550px){.topology-map{gap:32px}.topology-band{gap:12px;grid-template-columns:repeat(2,minmax(0,1fr))}.topology-card{padding:9px}.topology-card-head{gap:5px}.topology-card-head strong{font-size:15px}.topology-card-head>.icon{width:21px;height:21px}.topology-panel{width:min(100%,360px)}}
 @media(prefers-reduced-motion:reduce){.link-bubble{display:none}.link-still{display:inline}.topology-panel{animation:none}.topology-card,.topology-link path{transition:none}}
 .topology-capsule.assigned{color:var(--green,#37e9ae);border-color:currentColor}.topology-panel progress{width:100%;accent-color:#37e9ae}.topology-panel select{max-width:100%}
+.program-group{margin:8px 0;padding:8px 10px;border:1px solid var(--line);border-radius:9px}
+.program-group summary{cursor:pointer;font-weight:650;overflow-wrap:anywhere}
+.program-group[open]>summary{margin-bottom:8px}
+.program-group>.program-check,.program-group>button{margin-bottom:6px}
