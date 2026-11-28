@@ -30,6 +30,7 @@ for asset in index.html app.css app.js coordinator.js manifest.webmanifest icon-
 done
 install -m 0644 b2_setup.py "$BASE/b2_setup.py"
 install -m 0644 snapshots.py "$BASE/snapshots.py"
+install -m 0644 cluster.py "$BASE/cluster.py"
 install -m 0644 coordinator.py "$BASE/coordinator.py"
 install -m 0644 programs.py "$BASE/programs.py"
 if [ -f pair.py ]; then install -m 0644 pair.py "$BASE/pair.py"; fi

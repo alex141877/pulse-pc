@@ -84,3 +84,23 @@ Utiliser un dossier réel appartenant au compte de l’application. Son parent d
 Dans la règle de relais, saisir la clé commune et l’âge maximal accepté. Le coordinateur attend l’arrêt du programme, publie l’archive sous `pulsepc/<clé>/latest.tar.gz`, puis la destination télécharge, extrait et échange son dossier avec les données restaurées avant le démarrage. La restauration remplace le contenu du dossier dédié. Sans clé de sauvegarde, le relais convient aux applications sans données locales ou avec stockage partagé. Configurer dans B2 la rétention de la dernière version. Une panne soudaine nécessite une archive suffisamment récente déjà publiée et la confirmation d’isolement de l’ancienne machine. Pour publier des sauvegardes périodiques entre les relais, ajoute un champ `checkpoint` à l’entrée de chaque participant. Il contient les arguments d’une commande locale approuvée par l’administrateur, par exemple `["/usr/local/libexec/dayz-checkpoint"]`. Le coordinateur lance cette commande selon l’intervalle choisi dans DB. Le script s’exécute sous le compte du service, depuis le dossier de données, et doit produire sur sa sortie standard une archive tar.gz cohérente, contenant des chemins relatifs à ce dossier. Les messages du script vont sur la sortie d’erreur. La commande doit utiliser un mécanisme de capture adapté au serveur et au stockage. Copier des fichiers pendant que le jeu les modifie peut produire une sauvegarde incohérente.
 
 Dans DB, règle l’intervalle de sauvegarde et un âge maximal qui couvre l’intervalle et le temps d’envoi. Attends l’indication « Sauvegarde publiée dans Backblaze ». Une fois l’ancien hôte isolé, le coordinateur peut envoyer la dernière sauvegarde au PC de secours et lancer le service. Le coordinateur doit pouvoir survivre à la perte de l’hôte actif. L’adresse utilisée par les joueurs doit également leur permettre de joindre la machine de secours.
+
+### Coordination partagée entre les PC
+
+Chaque participant peut présenter les règles, effectuer un transfert et coordonner le prochain relais. Les règles et les étapes des transferts sont stockées dans etcd. Les archives restent dans B2. Pour tolérer une panne, configure trois membres etcd répartis sur trois machines indépendantes, ou utilise un cluster etcd redondant déjà disponible. Utilise un cluster réservé à PulsePC, accessible via Tailscale et protégé par des certificats TLS client et serveur.
+
+Crée le même fichier `/etc/pulsepc/cluster.json` (mode 0600, propriétaire root) sur chaque PC PulsePC qui doit coordonner. Utilise le même UUID sur tous les membres et les chemins vers les certificats propres à chaque machine.
+
+```json
+{
+  "id": "2f53a6d8-6c81-43d8-8f29-3027092b8356",
+  "endpoints": ["https://pc1.example.ts.net:2379", "https://pc2.example.ts.net:2379", "https://pc3.example.ts.net:2379"],
+  "ca": "/etc/pulsepc/etcd-ca.pem",
+  "cert": "/etc/pulsepc/etcd-client.pem",
+  "key": "/etc/pulsepc/etcd-client.key"
+}
+```
+
+Les certificats des endpoints doivent couvrir les noms utilisés dans leurs URL. Sur un PC qui contient déjà des règles locales, retire-les après avoir relevé leur configuration, puis recrée-les une seule fois dans le cluster. Les agents refusent une configuration de cluster en présence de règles locales pour éviter deux décisions concurrentes. Les participants raccordés au cluster doivent garder ce fichier en place tant que des programmes y sont gérés. Configure la compaction automatique d’etcd pour limiter l’historique des révisions.
+
+Dans DB, choisis n’importe quel PC raccordé pour ouvrir la liste partagée. En cas de panne de ce point d’accès, PulsePC essaie les autres nœuds configurés dans l’app et vérifie leur UUID. Coche « Maintenir cette application en marche » pour lancer et surveiller la charge attribuée. Place le PC qui détient les données initiales en premier lors de la création. Après un relais, l’hôte actif devient le propriétaire courant des données. Déploie le même mécanisme de confirmation d’isolement sur tous les coordinateurs. Si etcd perd sa majorité, les agents attendent son retour avant d’envoyer un nouveau transfert ou de démarrer une instance ailleurs.

@@ -6,9 +6,12 @@ import subprocess
 import threading
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
+
+from cluster import ClusterUnavailable, SharedConnection, configured_cluster
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
@@ -37,35 +40,66 @@ class Coordinator:
         self.path = directory / "coordinator.sqlite3"
         self.etc = etc
         self.lock = threading.RLock()
-        self.since = {}
         self.storage = None
         self.storage_time = 0
 
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
+        return self.schema(sqlite3.connect(self.path, timeout=10))
+
+    @staticmethod
+    def schema(db):
         db.row_factory = sqlite3.Row
+        db.execute("CREATE TABLE IF NOT EXISTS start_attempts (rule INTEGER PRIMARY KEY, attempted REAL)")
+        db.execute("CREATE TABLE IF NOT EXISTS triggers (rule INTEGER PRIMARY KEY, started REAL, observed REAL)")
         db.execute("CREATE TABLE IF NOT EXISTS checkpoints (rule INTEGER PRIMARY KEY, job TEXT, completed INTEGER, message TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS transfers (rule INTEGER PRIMARY KEY, target TEXT, job TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY, config TEXT, owner TEXT, phase TEXT, message TEXT)")
         return db
 
+    @contextmanager
+    def database(self, write=False):
+        cluster = configured_cluster(self.etc / "cluster.json")
+        if cluster is None:
+            with closing(self.connect()) as db:
+                yield db, None
+            return
+        if self.path.exists():
+            with closing(self.connect()) as local:
+                if local.execute("SELECT 1 FROM rules LIMIT 1").fetchone():
+                    raise ClusterUnavailable("Des règles locales existent encore. Migre-les avant d’activer le cluster.")
+        if write:
+            with cluster.writer() as writer:
+                with closing(sqlite3.connect(":memory:", factory=SharedConnection)) as db:
+                    db.writer = writer
+                    state = cluster.read()
+                    if state:
+                        db.deserialize(state)
+                    yield self.schema(db), cluster.identity
+        else:
+            with closing(sqlite3.connect(":memory:")) as db:
+                state = cluster.read()
+                if state:
+                    db.deserialize(state)
+                yield self.schema(db), cluster.identity
+
     def overview(self):
-        with closing(self.connect()) as db:
+        with self.database() as (db,cluster):
             rules = []
             for row in db.execute("SELECT * FROM rules ORDER BY id"):
                 cfg = json.loads(row["config"])
                 checkpoint = db.execute("SELECT completed,message FROM checkpoints WHERE rule=?", (row["id"],)).fetchone()
                 rules.append({**dict(row), "checkpoint": dict(checkpoint) if checkpoint else None, "config": {**cfg, "peers": [
                     {k:p[k] for k in ("name","url","program")} for p in cfg["peers"]]}})
-            return {"rules": rules, "storage": self.storage}
+            return {"rules": rules, "storage": self.storage, "cluster": cluster}
 
     def configure(self, data):
-        with self.lock, closing(self.connect()) as db, db:
+        with self.lock, self.database(write=True) as (db,_), db:
             if data.get("remove") is not None:
                 db.execute("DELETE FROM rules WHERE id=?", (int(data["remove"]),))
                 db.execute("DELETE FROM checkpoints WHERE rule=?", (int(data["remove"]),))
                 db.execute("DELETE FROM transfers WHERE rule=?", (int(data["remove"]),))
-                self.since.pop(int(data["remove"]), None)
+                db.execute("DELETE FROM triggers WHERE rule=?", (int(data["remove"]),))
+                db.execute("DELETE FROM start_attempts WHERE rule=?", (int(data["remove"]),))
                 return
             peers = data.get("peers")
             name = data.get("name")
@@ -97,7 +131,10 @@ class Coordinator:
                 raise ValueError("L’intervalle de sauvegarde doit être inférieur ou égal à l’âge maximal.")
             if key and any(json.loads(row[0]).get("backup") == key for row in db.execute("SELECT config FROM rules")):
                 raise ValueError("Cette sauvegarde est déjà utilisée par une autre règle.")
-            cfg = dict(backupInterval=interval, backup=key, maxAge=age, name=name.strip(), peers=peers, minutes=minutes, threshold=threshold, trigger=trigger, mode=mode)
+            always_on = data.get("alwaysOn", False)
+            if type(always_on) is not bool:
+                raise ValueError("Mode de disponibilité invalide.")
+            cfg = dict(alwaysOn=always_on, backupInterval=interval, backup=key, maxAge=age, name=name.strip(), peers=peers, minutes=minutes, threshold=threshold, trigger=trigger, mode=mode)
             db.execute("INSERT INTO rules(config,owner,phase,message) VALUES(?,?,?,?)",
                        (json.dumps(cfg),peers[0]["url"],"watch","En attente des mesures."))
 
@@ -134,19 +171,44 @@ class Coordinator:
         def update(message, phase="watch", host=owner):
             with db:
                 db.execute("UPDATE rules SET owner=?,phase=?,message=? WHERE id=?", (host,phase,message,key))
+        def command(peer, path, data):
+            if isinstance(db, SharedConnection):
+                db.assert_current(30)
+            return remote(peer,path,data)
+
+        def schedule_start(message, host=owner):
+            with db:
+                db.execute("DELETE FROM triggers WHERE rule=?", (key,))
+                db.execute("DELETE FROM start_attempts WHERE rule=?", (key,))
+                db.execute("UPDATE rules SET phase='starting',owner=?,message=? WHERE id=?", (host,message,key))
+
         if row["phase"] == "starting":
             if obs and obs[1] == "on":
                 with db:
                     db.execute("UPDATE checkpoints SET job=NULL WHERE rule=?", (key,))
                 update("Relais confirmé sur " + source["name"])
+            elif obs and obs[1] == "off":
+                attempt = db.execute("SELECT attempted FROM start_attempts WHERE rule=?", (key,)).fetchone()
+                now = time.time()
+                if not attempt or not 0 <= now - attempt["attempted"] < 45:
+                    with db:
+                        db.execute("INSERT OR REPLACE INTO start_attempts VALUES(?,?)", (key,now))
+                    command(source,"/api/action",dict(action="program-start",target=source["program"]))
+                    update("Démarrage envoyé. Attente de confirmation.","starting")
+            elif obs is None and (cfg.get("alwaysOn") or cfg["trigger"] == "offline"):
+                update("L’hôte attribué est injoignable. Surveillance reprise.")
             return
+
         def snapshot(peer,operation,job,check=False):
-            return remote(peer,"/api/snapshot",dict(job=job,program=peer["program"],operation=operation,
+            return command(peer,"/api/snapshot",dict(job=job,program=peer["program"],operation=operation,
                           key=cfg["backup"],maxAge=cfg["maxAge"],check=check))["state"]
         if row["phase"] in ("publish","restore"):
             transfer=db.execute("SELECT target,job FROM transfers WHERE rule=?",(key,)).fetchone()
             dest=next(p for p in peers if p["url"]==transfer["target"])
             publishing=row["phase"]=="publish"
+            if publishing and obs is None:
+                update("La source a disparu. Vérification de l’isolement avant de reprendre.")
+                return
             if not publishing:
                 target_sample=sample(dest)
                 if not target_sample or target_sample[1]!="off":
@@ -160,28 +222,41 @@ class Coordinator:
                     db.execute("UPDATE transfers SET job=? WHERE rule=?",(uuid.uuid4().hex,key))
                     db.execute("UPDATE rules SET phase='restore', message='Restauration sur le PC de secours.' WHERE id=?",(key,))
                 return
-            update("Fichiers restaurés. Démarrage en cours.","starting",dest["url"])
-            remote(dest,"/api/action",dict(action="program-start",target=dest["program"]))
+            schedule_start("Fichiers restaurés. Démarrage prévu.",dest["url"])
             return
-        now = time.monotonic()
+        now = time.time()
         trigger = cfg["trigger"]
         if obs is None:
-            hit = trigger == "offline"
+            hit = trigger == "offline" or cfg.get("alwaysOn")
         else:
             m, status = obs
             hit = status == "on" and ((trigger == "critical" and m["status"]["level"] == "red") or
                 (trigger == "cpu" and (m["cpu"]["usage"] or 0) >= cfg["threshold"]))
         if row["phase"] == "watch":
             if not hit:
-                self.since.pop(key,None)
+                with db:
+                    db.execute("DELETE FROM triggers WHERE rule=?",(key,))
+                if cfg.get("alwaysOn") and obs and obs[1] == "off":
+                    for peer in peers:
+                        if peer["url"] == owner:
+                            continue
+                        other = sample(peer)
+                        if other and other[1] == "on":
+                            update("Une autre instance tourne sur " + peer["name"] + ". Vérifie l’attribution.", "blocked")
+                            return
+                        if not other or other[1] != "off":
+                            update("Démarrage en attente de l’état des autres PC.")
+                            return
+                    schedule_start("Démarrage prévu sur " + source["name"])
+                    return
                 if obs and obs[1] == "on" and cfg.get("backupInterval"):
                     self.checkpoint(db,row,cfg,source,snapshot)
                 update("Surveillance active." if obs else "Signal indisponible.")
                 return
-            started, previous = self.since.get(key,(now,now))
-            if now - previous > 90:
-                started = now
-            self.since[key] = (started,now)
+            pending = db.execute("SELECT started,observed FROM triggers WHERE rule=?",(key,)).fetchone()
+            started = pending["started"] if pending and 0 <= now - pending["observed"] <= 90 else now
+            with db:
+                db.execute("INSERT OR REPLACE INTO triggers VALUES(?,?,?)",(key,started,now))
             if now - started < cfg["minutes"]*60:
                 update("Condition en cours depuis %d s." % (now-started))
                 return
@@ -207,12 +282,14 @@ class Coordinator:
             # A timeout never proves that the previous writer has stopped.
             host = urlsplit(owner).hostname
             fence = self.etc / "fence" / host
+            if fence.is_file() and isinstance(db, SharedConnection):
+                db.assert_current(35)
             if not fence.is_file() or subprocess.run([str(fence)],timeout=30).returncode:
                 update("Source injoignable. Attente de confirmation de son arrêt.",row["phase"])
                 return
         elif obs[1] == "on":
             update("Arrêt de la source en cours.","stopping")
-            remote(source,"/api/action",dict(action="program-stop",target=source["program"]))
+            command(source,"/api/action",dict(action="program-stop",target=source["program"]))
             return
         elif obs[1] != "off":
             update("Attente de l’arrêt confirmé de la source.",row["phase"])
@@ -223,24 +300,28 @@ class Coordinator:
                 db.execute("INSERT OR REPLACE INTO transfers VALUES(?,?,?)",(key,dest["url"],uuid.uuid4().hex))
                 db.execute("UPDATE rules SET phase=?,message=? WHERE id=?",(phase,"Transfert de la sauvegarde en cours.",key))
             return
-        update("Démarrage envoyé. Attente de confirmation.","starting",dest["url"])
-        self.since.pop(key,None)
-        remote(dest,"/api/action",dict(action="program-start",target=dest["program"]))
+        schedule_start("Démarrage prévu sur " + dest["name"],dest["url"])
 
     def run(self):
         while True:
             try:
-                if self.path.exists():
-                    with closing(self.connect()) as db:
-                        for (key,) in db.execute("SELECT id FROM rules").fetchall():
-                            with self.lock:
+                if self.path.exists() or (self.etc / "cluster.json").exists():
+                    with self.database() as (db,_):
+                        keys = [key for (key,) in db.execute("SELECT id FROM rules WHERE phase!='blocked'")]
+                    for key in keys:
+                        try:
+                            with self.lock, self.database(write=True) as (db,_):
                                 row = db.execute("SELECT * FROM rules WHERE id=?",(key,)).fetchone()
                                 if row and row["phase"] != "blocked":
                                     try:
                                         self.tick(db,row)
+                                    except ClusterUnavailable:
+                                        raise
                                     except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
                                         with db:
                                             db.execute("UPDATE rules SET message=? WHERE id=?",("Opération non confirmée. Vérifie les agents.",key))
+                        except ClusterUnavailable:
+                            continue
                 remote_file = self.etc / "b2-remote"
                 if remote_file.is_file() and time.monotonic() >= self.storage_time:
                     self.storage_time = time.monotonic()+300

@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from coordinator import Coordinator
+from cluster import ClusterUnavailable
 from snapshots import Snapshots
 from programs import ConflictError, ProgramRegistry
 
@@ -121,7 +122,7 @@ def metrics():
         gpu = drm_gpu_usage() or gpu
     model = next((line.partition(":")[2].strip() for line in read("/proc/cpuinfo").splitlines()
                   if line.startswith("model name")), platform.machine())
-    return {"name": platform.node(), "os": platform.platform(), "uptime": duration(), "apiVersion": 8,
+    return {"name": platform.node(), "os": platform.platform(), "uptime": duration(), "apiVersion": 9,
             "cpu": {"usage": cpu_usage(), "name": model, "cores": os.cpu_count(), "load": round(os.getloadavg()[0], 2)},
             "memory": {"total": total, "used": used, "available": available, "free": free, "cached": cached},
             "disk": {"total": disk.f_blocks * disk.f_frsize, "used": used_disk, "available": available_disk,
@@ -260,7 +261,10 @@ class Handler(BaseHTTPRequestHandler):
         if request.path == "/api/coordinator":
             if not self.authorized(read(TOKEN)):
                 return self.respond(401, {"error":"Jeton de suivi refusé."})
-            return self.respond(200, COORDINATOR.overview())
+            try:
+                return self.respond(200, COORDINATOR.overview())
+            except ClusterUnavailable as error:
+                return self.respond(503, {"error":str(error)})
         if request.path == "/api/programs/config":
             if not self.authorized(read(ETC / "control-token")):
                 return self.respond(401, {"error": "Jeton de commande refusé."})
@@ -312,6 +316,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 COORDINATOR.configure(data)
                 return self.respond(200, {"ok": True})
+            except ClusterUnavailable as error:
+                return self.respond(503, {"error":str(error)})
             except (ValueError, TypeError, KeyError) as error:
                 return self.respond(422, {"error": str(error)})
         if self.path == "/api/programs/config":

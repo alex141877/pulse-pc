@@ -1,5 +1,6 @@
 'use strict';
 let coordinatorHost = localStorage.getItem('pulsepc.coordinator') || '';
+let coordinatorCluster = localStorage.getItem('pulsepc.coordinatorCluster') || '';
 let coordinatorData;
 let coordinatorAssignments = [];
 let coordinatorError = '';
@@ -16,8 +17,27 @@ async function refreshCoordinator(force=false) {
   if (!pc || coordinatorRequest === pc || (!force && Date.now()-coordinatorTime < 10000)) return;
   coordinatorRequest = pc;
   try {
-    const data = await api(pc,'/api/coordinator');
+    let selected = pc;
+    let data;
+    try {
+      data = await api(pc,'/api/coordinator');
+      if (coordinatorCluster && data.cluster !== coordinatorCluster) throw Error('Ce PC a quitté le cluster.');
+    } catch (initialError) {
+      if (!coordinatorCluster) throw initialError;
+      const alternatives = pcs.filter(other=>other !== pc && other.inTopology);
+      const fallback = await Promise.any(alternatives.map(async other=>{
+        const candidate = await api(other,'/api/coordinator');
+        if (candidate.cluster !== coordinatorCluster) throw Error('Cluster différent.');
+        return {selected:other,data:candidate};
+      })).catch(()=>null);
+      if (!fallback) throw initialError;
+      ({selected,data} = fallback);
+    }
     if (coordinatorPc() !== pc) return;
+    coordinatorHost = selected.url;
+    coordinatorCluster = data.cluster || '';
+    localStorage.setItem('pulsepc.coordinator',coordinatorHost);
+    localStorage.setItem('pulsepc.coordinatorCluster',coordinatorCluster);
     coordinatorData = data;
     coordinatorError = '';
     coordinatorAssignments = data.rules.flatMap(r=>r.config.peers.filter(p=>p.url === r.owner).map(p=>p.url+'/'+p.program));
@@ -42,7 +62,7 @@ function drawCoordinator() {
   const scrollTop = panel.scrollTop;
   panel.hidden = false;
   q('#topology-panel-title').textContent = 'DB';
-  q('#topology-panel-pc').textContent = pc?.name || 'Choisir le coordinateur';
+  q('#topology-panel-pc').textContent = coordinatorCluster ? 'Cluster · accès par ' + (pc?.name || 'un nœud') : (pc?.name || 'Choisir le coordinateur');
   const list = q('#topology-panel-apps');
   const picker = el('select');
   picker.setAttribute('aria-label','PC coordinateur');
@@ -53,6 +73,8 @@ function drawCoordinator() {
   picker.onchange = ()=>{
     if (pc && !coordinatorData && !confirm('Les règles de l’ancien coordinateur peuvent encore tourner. As-tu vérifié leur arrêt ?')) {picker.value=pc.url;return;}
     coordinatorHost = picker.value;
+    coordinatorCluster = '';
+    localStorage.removeItem('pulsepc.coordinatorCluster');
     localStorage.setItem('pulsepc.coordinator',coordinatorHost);
     coordinatorData = null; coordinatorAssignments=[]; coordinatorError='';
     drawCoordinator(); refreshCoordinator(true);
@@ -71,6 +93,7 @@ function drawCoordinator() {
       const host=cfg.peers.find(p=>p.url===r.owner);
       const condition={cpu:'CPU ≥ '+cfg.threshold+' %',critical:'État critique',offline:'Perte de signal'}[cfg.trigger];
       box.append(el('strong',cfg.name),el('p',condition+' pendant '+cfg.minutes+' min · '+host.name),el('p',r.message));
+      if (cfg.alwaysOn) box.append(el('small','Maintien en marche activé','muted'));
       if (cfg.backupInterval) {
         box.append(el('p',r.checkpoint?.message || 'Première sauvegarde en attente.','muted'));
         if (r.checkpoint?.completed) box.append(el('small','Dernière publication · ' +
@@ -113,10 +136,13 @@ function coordinatorEditor(coordinator) {
   backup.placeholder='Ex. monde-minecraft';backup.pattern='[a-z0-9_-]{1,80}';
   field(form,'Identifiant de sauvegarde B2 (facultatif)',backup);
   const maxAge=number(form,'Âge maximal de la sauvegarde (minutes)',1440,10080);
+  const alwaysOn=el('input');
+  alwaysOn.type='checkbox';
+  field(form,'Maintenir cette application en marche',alwaysOn);
   const interval=number(form,'Sauvegarde automatique toutes les X minutes (0 = désactivée)',0,10080);
   interval.min=0;
-  interval.disabled = state.get(coordinator.id)?.data?.apiVersion < 8;
-  if (interval.disabled) form.append(el('p','Mets à jour l’agent du coordinateur pour les sauvegardes périodiques.','muted'));
+  alwaysOn.disabled = interval.disabled = (state.get(coordinator.id)?.data?.apiVersion || 0) < 9;
+  if (interval.disabled) form.append(el('p','Mets à jour l’agent du coordinateur pour les sauvegardes périodiques et le maintien en marche.','muted'));
   const rows=[];
   for(const pc of pcs.filter(p=>p.inTopology && p.control)){
     const section=el('div',undefined,'panel'),program=el('select');
@@ -139,7 +165,7 @@ function coordinatorEditor(coordinator) {
     submit.disabled=true;
     try{
       await api(coordinator,'/api/coordinator',{name:name.value,trigger:trigger.value,minutes:minutes.valueAsNumber,
-        threshold:threshold.valueAsNumber,mode:mode.value,backup:backup.value.trim(),maxAge:maxAge.valueAsNumber,backupInterval:interval.valueAsNumber,peers});
+        threshold:threshold.valueAsNumber,mode:mode.value,alwaysOn:alwaysOn.checked,backup:backup.value.trim(),maxAge:maxAge.valueAsNumber,backupInterval:interval.valueAsNumber,peers});
       q('#program-dialog').close();await refreshCoordinator(true);
     }catch(e){error.textContent=e.message;}finally{submit.disabled=false;}
   };
