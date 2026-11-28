@@ -505,6 +505,17 @@ function renderNodes(content) {
 
 function renderSettings(content) {
   content.append(header('Paramètres',addButton()));
+  if (window.pulsepcDesktop?.checkUpdate || window.pulsepcUpdates) {
+    const updates = el('section',undefined,'panel settings-row');
+    const check = button('Vérifier les mises à jour',async () => {
+      if (window.pulsepcDesktop?.checkUpdate) {
+        const result = await window.pulsepcDesktop.checkUpdate();
+        window.alert(result);
+      } else window.pulsepcUpdates.postMessage('check');
+    });
+    updates.append(el('strong','Mises à jour GitHub'),check);
+    content.append(updates);
+  }
   const panel = el('section',undefined,'panel');
   if (!pcs.length) panel.append(el('p','Aucun PC configuré.','muted'));
   for (const pc of pcs) {

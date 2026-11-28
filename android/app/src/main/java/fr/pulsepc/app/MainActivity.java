@@ -66,6 +66,10 @@ public class MainActivity extends Activity {
             }
         });
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(webView, "pulsepcUpdates", Collections.singleton("https://" + LOCAL),
+                    (view, message, origin, mainFrame, reply) -> {
+                        if (mainFrame && "check".equals(message.getData())) startUpdateCheck(true);
+                    });
             WebViewCompat.addWebMessageListener(webView, "pulsepcFiles", Collections.singleton("https://" + LOCAL),
                     (view, message, origin, mainFrame, reply) -> {
                         if (mainFrame) exportPrograms(message.getData());
@@ -85,7 +89,7 @@ public class MainActivity extends Activity {
         });
         setContentView(webView);
         webView.loadUrl("https://" + LOCAL + "/assets/index.html");
-        new Thread(this::checkForUpdate, "pulsepc-update").start();
+        startUpdateCheck(false);
     }
 
     private void exportPrograms(String data) {
@@ -142,7 +146,15 @@ public class MainActivity extends Activity {
         return 0;
     }
 
-    private void checkForUpdate() {
+    private final java.util.concurrent.atomic.AtomicBoolean checking = new java.util.concurrent.atomic.AtomicBoolean();
+    private void startUpdateCheck(boolean manual) {
+        if (checking.compareAndSet(false, true)) new Thread(() -> checkForUpdate(manual), "pulsepc-update").start();
+        else if (manual) notifyUpdate("Vérification en cours.");
+    }
+    private void notifyUpdate(String text) {
+        runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
+    }
+    private void checkForUpdate(boolean manual) {
         HttpURLConnection connection = null;
         try {
             String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
@@ -155,41 +167,63 @@ public class MainActivity extends Activity {
                 release = new JSONObject(scanner.next());
             }
             String tag = release.getString("tag_name");
-            if (!tag.matches("v[0-9]+\\.[0-9]+\\.[0-9]+") || compareVersions(tag, version) <= 0) return;
+            if (!tag.matches("v[0-9]+\\.[0-9]+\\.[0-9]+")) throw new IOException();
+            if (compareVersions(tag, version) <= 0) {
+                if (manual) notifyUpdate("PulsePC est à jour.");
+                return;
+            }
             String filename = "PulsePC-Android.apk";
             org.json.JSONArray assets = release.getJSONArray("assets");
             for (int i = 0; i < assets.length(); i++) {
                 JSONObject asset = assets.getJSONObject(i);
                 String url = asset.optString("browser_download_url");
                 if (asset.optString("name").equals(filename) && url.equals(ASSET_PREFIX + tag + "/" + filename)) {
-                    runOnUiThread(() -> offerUpdate(tag, url));
-                    break;
+                    runOnUiThread(() -> offerUpdate(tag, url, manual));
+                    return;
                 }
             }
+            if (manual) notifyUpdate("L’APK de cette version est indisponible.");
         } catch (Exception ignored) {
-            // An offline update check must not interrupt monitoring.
+            if (manual) notifyUpdate("Vérification GitHub impossible. Réessaie plus tard.");
         } finally {
             if (connection != null) connection.disconnect();
+            checking.set(false);
         }
     }
 
-    private void offerUpdate(String tag, String url) {
+    private void offerUpdate(String tag, String url, boolean manual) {
         android.content.SharedPreferences preferences = getSharedPreferences("updates", MODE_PRIVATE);
-        if (isFinishing() || isDestroyed() || preferences.getString("downloaded", "").equals(tag)) return;
+        if (isFinishing() || isDestroyed()) return;
         try {
+            DownloadManager manager = getSystemService(DownloadManager.class);
+            if (tag.equals(preferences.getString("downloaded", ""))) {
+                long id = preferences.getLong("downloadId", -1);
+                try (android.database.Cursor cursor = manager.query(new DownloadManager.Query().setFilterById(id))) {
+                    if (cursor != null && cursor.moveToFirst()) {
+                        int status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                        if (status != DownloadManager.STATUS_FAILED) {
+                            if (manual) {
+                                if (status == DownloadManager.STATUS_SUCCESSFUL) startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
+                                else notifyUpdate("Téléchargement en cours.");
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
             DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url))
                     .setTitle("PulsePC " + tag)
                     .setMimeType("application/vnd.android.package-archive")
                     .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                     .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "PulsePC-" + tag + ".apk");
-            getSystemService(DownloadManager.class).enqueue(request);
-            preferences.edit().putString("downloaded", tag).apply();
+            long downloadId = manager.enqueue(request);
+            preferences.edit().putString("downloaded", tag).putLong("downloadId", downloadId).apply();
             new AlertDialog.Builder(this)
                     .setTitle("Mise à jour PulsePC " + tag)
                     .setMessage("Le téléchargement a démarré. À la fin, ouvre l’APK dans tes téléchargements et confirme l’installation.")
                     .setPositiveButton("OK", null).show();
         } catch (RuntimeException ignored) {
-            // Retry on the next launch if the Android download service is unavailable.
+            if (manual) notifyUpdate("Impossible d’ouvrir les téléchargements. Réessaie plus tard.");
         }
     }
 }

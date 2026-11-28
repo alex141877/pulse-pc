@@ -29,6 +29,17 @@ ipcMain.handle('connect', (event, address, user) => {
     terminal.once('spawn', () => { terminal.unref(); resolve(); });
   });
 });
+let updateMessage = '';
+async function checkUpdate() {
+  if (!app.isPackaged) return 'Les mises à jour sont disponibles dans la version installée.';
+  try {
+    await autoUpdater.checkForUpdates();
+    return updateMessage || 'Vérification terminée.';
+  } catch {
+    return 'GitHub est inaccessible. Réessaie plus tard.';
+  }
+}
+ipcMain.handle('check-update', checkUpdate);
 app.whenReady().then(() => {
   openWindow();
   const tailscale = path.join(process.env.ProgramFiles || 'C:\\Program Files','Tailscale','tailscale.exe');
@@ -39,9 +50,11 @@ app.whenReady().then(() => {
   if (app.isPackaged) {
     autoUpdater.on('error', error => console.warn('PulsePC update',error.message));
     autoUpdater.autoInstallOnAppQuit = true;
-    const check = () => autoUpdater.checkForUpdates().catch(() => {});
-    check();
-    setInterval(check, 4 * 60 * 60 * 1000).unref();
+    autoUpdater.on('update-not-available', () => { updateMessage = 'PulsePC est à jour.'; });
+    autoUpdater.on('update-available', () => { updateMessage = 'Mise à jour disponible. Téléchargement en cours.'; });
+    autoUpdater.on('update-downloaded', () => { updateMessage = 'Mise à jour prête. Ferme PulsePC pour l’installer.'; });
+    checkUpdate();
+    setInterval(checkUpdate, 4 * 60 * 60 * 1000).unref();
   }
 });
 app.on('window-all-closed', () => app.quit());
