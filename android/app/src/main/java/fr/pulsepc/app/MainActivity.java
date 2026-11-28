@@ -1,7 +1,6 @@
 package fr.pulsepc.app;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
@@ -68,7 +67,11 @@ public class MainActivity extends Activity {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             WebViewCompat.addWebMessageListener(webView, "pulsepcUpdates", Collections.singleton("https://" + LOCAL),
                     (view, message, origin, mainFrame, reply) -> {
-                        if (mainFrame && "check".equals(message.getData())) startUpdateCheck(true);
+                        if (!mainFrame) return;
+                        String command = message.getData();
+                        if ("check".equals(command)) startUpdateCheck();
+                        if ("install".equals(command)) openUpdateInstaller();
+                        reply.postMessage(updateStatus().toString());
                     });
             WebViewCompat.addWebMessageListener(webView, "pulsepcFiles", Collections.singleton("https://" + LOCAL),
                     (view, message, origin, mainFrame, reply) -> {
@@ -89,7 +92,7 @@ public class MainActivity extends Activity {
         });
         setContentView(webView);
         webView.loadUrl("https://" + LOCAL + "/assets/index.html");
-        startUpdateCheck(false);
+        startUpdateCheck();
     }
 
     private void exportPrograms(String data) {
@@ -147,14 +150,74 @@ public class MainActivity extends Activity {
     }
 
     private final java.util.concurrent.atomic.AtomicBoolean checking = new java.util.concurrent.atomic.AtomicBoolean();
-    private void startUpdateCheck(boolean manual) {
-        if (checking.compareAndSet(false, true)) new Thread(() -> checkForUpdate(manual), "pulsepc-update").start();
-        else if (manual) notifyUpdate("Vérification en cours.");
+    private volatile JSONObject update = updateState("idle", null, null);
+
+    private static JSONObject updateState(String phase, String version, String message) {
+        JSONObject state = new JSONObject();
+        try {
+            state.put("phase", phase);
+            state.put("version", version);
+            state.put("message", message);
+        } catch (org.json.JSONException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+        return state;
     }
-    private void notifyUpdate(String text) {
-        runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
+
+    private void startUpdateCheck() {
+        if (checking.compareAndSet(false, true)) {
+            update = updateState("checking", null, null);
+            new Thread(this::checkForUpdate, "pulsepc-update").start();
+        }
     }
-    private void checkForUpdate(boolean manual) {
+
+    private JSONObject updateStatus() {
+        JSONObject current = update;
+        if (!"downloading".equals(current.optString("phase"))) return current;
+        long id = getSharedPreferences("updates", MODE_PRIVATE).getLong("downloadId", -1);
+        DownloadManager manager = getSystemService(DownloadManager.class);
+        String version = current.optString("version");
+        try (android.database.Cursor row = manager.query(new DownloadManager.Query().setFilterById(id))) {
+            if (row != null && row.moveToFirst()) {
+                int state = row.getInt(row.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                if (state == DownloadManager.STATUS_SUCCESSFUL) return updateState("ready", version, null);
+                if (state != DownloadManager.STATUS_FAILED) {
+                    long total = row.getLong(row.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                    long loaded = row.getLong(row.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                    if (total > 0) {
+                        JSONObject progress = updateState("downloading", version, null);
+                        progress.put("percent", 100.0 * loaded / total);
+                        return progress;
+                    }
+                    return current;
+                }
+            }
+        } catch (RuntimeException | org.json.JSONException ignored) {}
+        return updateState("error", version, "Le téléchargement a échoué. Réessaie depuis les paramètres.");
+    }
+
+    private void openUpdateInstaller() {
+        if (!"ready".equals(updateStatus().optString("phase"))) return;
+        long id = getSharedPreferences("updates", MODE_PRIVATE).getLong("downloadId", -1);
+        DownloadManager manager = getSystemService(DownloadManager.class);
+        Uri apk = manager.getUriForDownloadedFile(id);
+        if (apk != null) {
+            Intent install = new Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(apk, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try {
+                startActivity(install);
+                return;
+            } catch (ActivityNotFoundException | SecurityException ignored) {}
+        }
+        try {
+            startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
+        } catch (ActivityNotFoundException ignored) {
+            update = updateState("error", null, "Ouvre l’APK depuis le dossier Téléchargements.");
+        }
+    }
+
+    private void checkForUpdate() {
         HttpURLConnection connection = null;
         try {
             String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
@@ -169,7 +232,7 @@ public class MainActivity extends Activity {
             String tag = release.getString("tag_name");
             if (!tag.matches("v[0-9]+\\.[0-9]+\\.[0-9]+")) throw new IOException();
             if (compareVersions(tag, version) <= 0) {
-                if (manual) notifyUpdate("PulsePC est à jour.");
+                update = updateState("current", null, null);
                 return;
             }
             String filename = "PulsePC-Android.apk";
@@ -178,20 +241,20 @@ public class MainActivity extends Activity {
                 JSONObject asset = assets.getJSONObject(i);
                 String url = asset.optString("browser_download_url");
                 if (asset.optString("name").equals(filename) && url.equals(ASSET_PREFIX + tag + "/" + filename)) {
-                    runOnUiThread(() -> offerUpdate(tag, url, manual));
+                    runOnUiThread(() -> offerUpdate(tag, url));
                     return;
                 }
             }
-            if (manual) notifyUpdate("L’APK de cette version est indisponible.");
+            update = updateState("error", null, "L’APK de cette version est indisponible.");
         } catch (Exception ignored) {
-            if (manual) notifyUpdate("Vérification GitHub impossible. Réessaie plus tard.");
+            update = updateState("error", null, "Impossible de contacter GitHub. Réessaie plus tard.");
         } finally {
             if (connection != null) connection.disconnect();
             checking.set(false);
         }
     }
 
-    private void offerUpdate(String tag, String url, boolean manual) {
+    private void offerUpdate(String tag, String url) {
         android.content.SharedPreferences preferences = getSharedPreferences("updates", MODE_PRIVATE);
         if (isFinishing() || isDestroyed()) return;
         try {
@@ -202,10 +265,7 @@ public class MainActivity extends Activity {
                     if (cursor != null && cursor.moveToFirst()) {
                         int status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
                         if (status != DownloadManager.STATUS_FAILED) {
-                            if (manual) {
-                                if (status == DownloadManager.STATUS_SUCCESSFUL) startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
-                                else notifyUpdate("Téléchargement en cours.");
-                            }
+                            update = updateState("downloading", tag, null);
                             return;
                         }
                     }
@@ -218,12 +278,9 @@ public class MainActivity extends Activity {
                     .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "PulsePC-" + tag + ".apk");
             long downloadId = manager.enqueue(request);
             preferences.edit().putString("downloaded", tag).putLong("downloadId", downloadId).apply();
-            new AlertDialog.Builder(this)
-                    .setTitle("Mise à jour PulsePC " + tag)
-                    .setMessage("Le téléchargement a démarré. À la fin, ouvre l’APK dans tes téléchargements et confirme l’installation.")
-                    .setPositiveButton("OK", null).show();
+            update = updateState("downloading", tag, null);
         } catch (RuntimeException ignored) {
-            if (manual) notifyUpdate("Impossible d’ouvrir les téléchargements. Réessaie plus tard.");
+            update = updateState("error", tag, "Impossible de démarrer le téléchargement. Réessaie plus tard.");
         }
     }
 }

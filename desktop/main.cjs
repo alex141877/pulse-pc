@@ -29,17 +29,29 @@ ipcMain.handle('connect', (event, address, user) => {
     terminal.once('spawn', () => { terminal.unref(); resolve(); });
   });
 });
-let updateMessage = '';
+let update = {phase:'idle'};
 async function checkUpdate() {
-  if (!app.isPackaged) return 'Les mises à jour sont disponibles dans la version installée.';
-  try {
-    await autoUpdater.checkForUpdates();
-    return updateMessage || 'Vérification terminée.';
-  } catch {
-    return 'GitHub est inaccessible. Réessaie plus tard.';
+  if (!app.isPackaged) {
+    update = {phase:'error',message:'Les mises à jour sont disponibles dans la version installée.'};
+  } else if (!['checking','downloading','ready','installing'].includes(update.phase)) {
+    update = {phase:'checking'};
+    try {
+      await autoUpdater.checkForUpdates();
+    } catch {
+      update = {phase:'error',message:'Impossible de contacter GitHub. Réessaie plus tard.'};
+    }
   }
+  return update;
 }
 ipcMain.handle('check-update', checkUpdate);
+ipcMain.handle('update-status', () => update);
+ipcMain.handle('install-update', () => {
+  if (update.phase === 'ready') {
+    update = {...update,phase:'installing'};
+    setTimeout(()=>autoUpdater.quitAndInstall(false,true),250);
+  }
+  return update;
+});
 app.whenReady().then(() => {
   openWindow();
   const tailscale = path.join(process.env.ProgramFiles || 'C:\\Program Files','Tailscale','tailscale.exe');
@@ -48,11 +60,15 @@ app.whenReady().then(() => {
     process.on('error', console.error);
   }
   if (app.isPackaged) {
-    autoUpdater.on('error', error => console.warn('PulsePC update',error.message));
     autoUpdater.autoInstallOnAppQuit = true;
-    autoUpdater.on('update-not-available', () => { updateMessage = 'PulsePC est à jour.'; });
-    autoUpdater.on('update-available', () => { updateMessage = 'Mise à jour disponible. Téléchargement en cours.'; });
-    autoUpdater.on('update-downloaded', () => { updateMessage = 'Mise à jour prête. Ferme PulsePC pour l’installer.'; });
+    autoUpdater.on('error', error => {
+      console.warn('PulsePC update',error.message);
+      update = {phase:'error',message:'La mise à jour a échoué. Réessaie plus tard.'};
+    });
+    autoUpdater.on('update-not-available', () => { update = {phase:'current'}; });
+    autoUpdater.on('update-available', info => { update = {phase:'downloading',version:info.version}; });
+    autoUpdater.on('download-progress', progress => { update = {...update,phase:'downloading',percent:progress.percent}; });
+    autoUpdater.on('update-downloaded', info => { update = {phase:'ready',version:info.version}; });
     checkUpdate();
     setInterval(checkUpdate, 4 * 60 * 60 * 1000).unref();
   }

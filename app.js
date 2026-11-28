@@ -515,17 +515,56 @@ function renderNodes(content) {
   renderTopologyPanel();
 }
 
+let updateState = {phase:'idle'};
+function showUpdateState(state) {
+  updateState = state;
+  const section = q('#update-settings');
+  if (!section) return;
+  const version = state.version ? ' · ' + state.version : '';
+  const percent = Number.isFinite(state.percent) ? Math.round(Math.min(100,Math.max(0,state.percent))) : null;
+  const labels = {
+    idle:'Recherche sur GitHub disponible.', checking:'Recherche d’une mise à jour…',
+    current:'PulsePC est à jour.', downloading:'Téléchargement' + version + (percent === null ? '…' : ' · ' + percent + ' %'),
+    ready:window.pulsepcUpdates ? 'APK prêt' + version + '. Android demandera de confirmer l’installation.' : 'Prête à installer' + version,
+    installing:'Ouverture de l’installateur…', error:state.message || 'La mise à jour a échoué.'
+  };
+  const status = section.querySelector('p');
+  if (status.textContent !== labels[state.phase]) status.textContent = labels[state.phase] || labels.idle;
+  const progress = section.querySelector('progress');
+  progress.hidden = !['checking','downloading','installing'].includes(state.phase);
+  if (state.phase === 'downloading' && percent !== null) progress.value = percent;
+  else progress.removeAttribute('value');
+  section.querySelector('[data-update=install]').hidden = state.phase !== 'ready';
+  section.querySelector('[data-update=check]').disabled = ['checking','downloading','ready','installing'].includes(state.phase);
+}
+async function updateCommand(command) {
+  try {
+    if (window.pulsepcUpdates) window.pulsepcUpdates.postMessage(command);
+    else if (desktop?.updateStatus) {
+      const method = {check:'checkUpdate',install:'installUpdate',status:'updateStatus'}[command];
+      showUpdateState(await desktop[method]());
+    }
+  } catch {
+    showUpdateState({phase:'error',message:'Le suivi de la mise à jour est indisponible.'});
+  }
+}
 function renderSettings(content) {
   content.append(header('Paramètres',addButton()));
-  if (window.pulsepcDesktop?.checkUpdate || window.pulsepcUpdates) {
-    const updates = el('section',undefined,'panel settings-row');
-    const check = button('Vérifier les mises à jour',async () => {
-      if (window.pulsepcDesktop?.checkUpdate) {
-        const result = await window.pulsepcDesktop.checkUpdate();
-        window.alert(result);
-      } else window.pulsepcUpdates.postMessage('check');
-    });
-    updates.append(el('strong','Mises à jour GitHub'),check);
+  if (desktop?.updateStatus || window.pulsepcUpdates) {
+    const updates = el('section',undefined,'panel update-settings');
+    updates.id='update-settings';
+    const status=el('p',undefined,'muted');
+    status.setAttribute('role','status');
+    const progress=el('progress');
+    progress.max=100;
+    progress.setAttribute('aria-label','Progression de la mise à jour');
+    const check=button('Vérifier les mises à jour',()=>updateCommand('check'));
+    check.dataset.update='check';
+    const install=button('Installer',()=>updateCommand('install'));
+    install.dataset.update='install';
+    const actions=el('div',undefined,'actions');
+    actions.append(check,install);
+    updates.append(el('h2','Mises à jour GitHub'),status,progress,actions);
     content.append(updates);
   }
   const panel = el('section',undefined,'panel');
@@ -1172,6 +1211,7 @@ function render() {
   else if (view === 'settings') renderSettings(next);
   else renderOverview(next);
   content.replaceChildren(next);
+  if (view === 'settings') showUpdateState(updateState);
   const replacement = programId
     ? [...content.querySelectorAll('[data-program-action]')].find(button=>button.dataset.programAction===programId)
     : content.querySelectorAll('button')[buttonIndex];
@@ -1298,4 +1338,10 @@ for (const item of document.querySelectorAll('nav button')) {
 }
 render();
 poll();
+if (window.pulsepcUpdates) {
+  window.pulsepcUpdates.onmessage = event => {
+    try { showUpdateState(JSON.parse(event.data)); } catch {}
+  };
+}
+setInterval(()=>{ if (view === 'settings') updateCommand('status'); },1000);
 setInterval(poll,5000);

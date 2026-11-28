@@ -127,3 +127,6 @@ textarea{width:100%;resize:vertical;font:inherit;color:inherit;border:1px solid 
 .program-group>.program-check,.program-group>button{margin-bottom:6px}
 
 html,.topology-panel{overflow-anchor:none}
+
+.update-settings{display:grid;gap:10px;margin-bottom:16px}
+.update-settings progress{width:100%;height:9px;accent-color:var(--green)}
