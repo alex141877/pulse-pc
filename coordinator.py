@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
@@ -22,7 +23,7 @@ def remote(peer, path, data=None):
     body = None if data is None else json.dumps(data).encode()
     req = Request(peer["url"] + path, data=body, headers={
         "Authorization": "Bearer " + token, "Content-Type": "application/json"})
-    with build_opener(NoRedirect()).open(req, timeout=25 if data else 5) as response:
+    with build_opener(NoRedirect()).open(req, timeout=25 if data and data.get("check") is not True else 5) as response:
         return json.load(response)
 
 def sample(peer):
@@ -94,9 +95,44 @@ class Coordinator:
                     {k:p[k] for k in ("name","url","program")} for p in cfg["peers"]]}})
             return {"rules": rules, "storage": self.storage, "cluster": cluster}
 
-    def configure(self, data):
+    def verify_participants(self, cfg):
+        def verify(peer):
+            obs = sample(peer)
+            if not obs:
+                return None, "Agent injoignable ou mesures périmées."
+            if obs[1] not in ("on", "off"):
+                return None, "L’état du programme est inconnu."
+            if peer != cfg["peers"][0] and obs[1] != "off":
+                return None, "Arrête le programme sur ce PC de secours."
+            if not cfg["backup"]:
+                return "", None
+            operations = ("restore", "checkpoint") if cfg["backupInterval"] else ("restore",)
+            storage = None
+            for operation in operations:
+                try:
+                    response = remote(peer,"/api/snapshot",dict(job=uuid.uuid4().hex,check=True,
+                                      operation=operation,program=peer["program"],key=cfg["backup"],maxAge=cfg["maxAge"]))
+                    if response.get("state") != "ready" or not response.get("storage"):
+                        raise ValueError()
+                    storage = response["storage"]
+                except (OSError,ValueError,KeyError,TypeError):
+                    label = "sauvegarde périodique" if operation == "checkpoint" else "restauration"
+                    return None, f"Configuration de {label} incomplète. Vérifie B2, le dossier et la version de l’agent."
+            return storage, None
+
+        with ThreadPoolExecutor(max_workers=16) as workers:
+            results = list(workers.map(verify, cfg["peers"]))
+        errors = [peer["name"] + " · " + error for peer,(_,error) in zip(cfg["peers"],results) if error]
+        if errors:
+            raise ValueError(" | ".join(errors))
+        if len({storage for storage,_ in results}) > 1:
+            raise ValueError("Les PC ne pointent pas vers le même emplacement de sauvegarde.")
+
+    def configure(self, data, verify=False):
         with self.lock, self.database(write=True) as (db,_), db:
             if data.get("remove") is not None:
+                if data.get("check") is True:
+                    raise ValueError("Une vérification ne modifie pas les règles.")
                 db.execute("DELETE FROM rules WHERE id=?", (int(data["remove"]),))
                 db.execute("DELETE FROM checkpoints WHERE rule=?", (int(data["remove"]),))
                 db.execute("DELETE FROM restore_failures WHERE rule=?", (int(data["remove"]),))
@@ -139,6 +175,10 @@ class Coordinator:
             if type(always_on) is not bool:
                 raise ValueError("Mode de disponibilité invalide.")
             cfg = dict(alwaysOn=always_on, backupInterval=interval, backup=key, maxAge=age, name=name.strip(), peers=peers, minutes=minutes, threshold=threshold, trigger=trigger, mode=mode)
+            if verify:
+                self.verify_participants(cfg)
+                if data.get("check") is True:
+                    return
             db.execute("INSERT INTO rules(config,owner,phase,message) VALUES(?,?,?,?)",
                        (json.dumps(cfg),peers[0]["url"],"watch","En attente des mesures."))
 

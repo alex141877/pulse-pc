@@ -154,20 +154,26 @@ function coordinatorEditor(coordinator) {
   }
   form.append(el('p','Le coordinateur recevra les jetons des PC sélectionnés. Pour une application avec fichiers, configure ses sauvegardes et sa restauration avant d’activer le relais.'));
   const submit=el('button','Activer la règle');submit.type='submit';
-  form.append(error,submit,dialogCloseButton());
+  const verify=el('button','Vérifier les PC');
+  verify.type='submit';
+  verify.hidden=(state.get(coordinator.id)?.data?.apiVersion || 0) < 10;
+  form.append(error,verify,submit,dialogCloseButton());
   form.onsubmit=async event=>{
     event.preventDefault();
+    const check = event.submitter === verify;
     const selected=rows.filter(r=>r.program.value).sort((a,b)=>a.order.valueAsNumber-b.order.valueAsNumber);
     if(selected.length<2 || selected[0].order.valueAsNumber!==1 || new Set(selected.map(r=>r.order.valueAsNumber)).size!==selected.length){
       error.textContent='Choisis au moins deux PC et des priorités distinctes commençant à 1.';return;
     }
     const peers=selected.map(({pc,program})=>({name:pc.name,url:pc.url,token:pc.token,control:pc.control,program:program.value}));
-    submit.disabled=true;
+    verify.disabled=submit.disabled=true;
+    error.textContent=check ? "Vérification en cours…" : "";
     try{
-      await api(coordinator,'/api/coordinator',{name:name.value,trigger:trigger.value,minutes:minutes.valueAsNumber,
+      await api(coordinator,'/api/coordinator',{check,name:name.value,trigger:trigger.value,minutes:minutes.valueAsNumber,
         threshold:threshold.valueAsNumber,mode:mode.value,alwaysOn:alwaysOn.checked,backup:backup.value.trim(),maxAge:maxAge.valueAsNumber,backupInterval:interval.valueAsNumber,peers});
-      q('#program-dialog').close();await refreshCoordinator(true);
-    }catch(e){error.textContent=e.message;}finally{submit.disabled=false;}
+      if (check) error.textContent='Configuration trouvée sur tous les PC sélectionnés.';
+      else {q('#program-dialog').close();await refreshCoordinator(true);}
+    }catch(e){error.textContent=e.message;}finally{verify.disabled=submit.disabled=false;}
   };
 }
 

@@ -122,7 +122,7 @@ def metrics():
         gpu = drm_gpu_usage() or gpu
     model = next((line.partition(":")[2].strip() for line in read("/proc/cpuinfo").splitlines()
                   if line.startswith("model name")), platform.machine())
-    return {"name": platform.node(), "os": platform.platform(), "uptime": duration(), "apiVersion": 9,
+    return {"name": platform.node(), "os": platform.platform(), "uptime": duration(), "apiVersion": 10,
             "cpu": {"usage": cpu_usage(), "name": model, "cores": os.cpu_count(), "load": round(os.getloadavg()[0], 2)},
             "memory": {"total": total, "used": used, "available": available, "free": free, "cached": cached},
             "disk": {"total": disk.f_blocks * disk.f_frsize, "used": used_disk, "available": available_disk,
@@ -314,7 +314,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(422, {"error":str(error)})
         if self.path == "/api/coordinator":
             try:
-                COORDINATOR.configure(data)
+                COORDINATOR.configure(data,verify=True)
                 return self.respond(200, {"ok": True})
             except ClusterUnavailable as error:
                 return self.respond(503, {"error":str(error)})

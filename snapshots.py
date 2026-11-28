@@ -1,5 +1,6 @@
 """Snapshots for stopped workloads with an administrator-approved data directory."""
 import ctypes
+import hashlib
 import json
 import os
 import pwd
@@ -28,7 +29,8 @@ class Snapshots:
                 if old[:2] != (program,operation):
                     raise ValueError("Identifiant de transfert déjà utilisé.")
                 return {"state":old[2]}
-            if program in self.busy:
+            checking = data.get("check") is True
+            if program in self.busy and not checking:
                 return {"state":"busy"}
             try:
                 config = json.loads((self.etc/"snapshot-apps.json").read_text())[program]
@@ -36,6 +38,8 @@ class Snapshots:
                 account = pwd.getpwnam(config["user"])
                 key = config["key"]
                 bucket = (self.etc/"b2-remote").read_text().strip()
+                if not bucket or not (self.etc/"rclone.conf").is_file() or not os.access("/usr/bin/rclone", os.X_OK):
+                    raise ValueError()
                 if key != data.get("key") or not directory.is_absolute() or directory.resolve() != directory or len(directory.parts)<3 or not directory.is_dir() or not account.pw_uid or directory.stat().st_uid != account.pw_uid or not re.fullmatch(r"[a-z0-9_-]{1,80}",key):
                     raise ValueError()
             except (OSError,KeyError,ValueError,TypeError):
@@ -47,11 +51,14 @@ class Snapshots:
             if operation == "checkpoint" and (
                 not isinstance(command, list) or not command or
                 not all(isinstance(arg, str) and "\0" not in arg for arg in command) or
-                not Path(command[0]).is_absolute()
+                not Path(command[0]).is_absolute() or not os.access(command[0], os.X_OK)
             ):
                 raise ValueError("Configure la commande de sauvegarde à chaud sur ce participant.")
-            if data.get("check") is True:
-                return {"state":"ready"}
+            if checking:
+                if operation == "restore" and not os.access(directory.parent, os.W_OK):
+                    raise ValueError("Le parent du dossier de données est en lecture seule.")
+                destination = bucket.partition(":")[2] or bucket
+                return {"state":"ready","storage":hashlib.sha256(destination.encode()).hexdigest()}
             self.busy.add(program)
             self.jobs[job]=(program,operation,"pending")
             threading.Thread(target=self.execute,args=(job,operation,program,directory,account,key,bucket,max_age,command),daemon=True).start()
