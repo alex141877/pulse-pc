@@ -704,7 +704,7 @@ function groupPrograms(entries) {
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group).push(entry);
   }
-  return [...groups].sort(([a],[b]) => a.localeCompare(b, 'fr'));
+  return [...groups];
 }
 const programGroupExpansion = new Map();
 function programGroup(name, count, open, context) {
@@ -1028,21 +1028,40 @@ function importPrograms(pc) {
 let programDrag;
 let savingProgramOrder = false;
 
-async function moveProgram(pc, id, target) {
+function reorderedPrograms(programs, id, target, movingGroup) {
+  const groups = new Map(groupPrograms(programs));
+  const order = [...groups.keys()];
+  if (movingGroup) {
+    if (!groups.has(id) || !groups.has(target.group)) throw Error('La liste a changé. Réessaie le déplacement.');
+    order.splice(order.indexOf(id),1);
+    order.splice(order.indexOf(target.group)+Number(target.after),0,id);
+  } else {
+    const entry = programs.find(item=>item.id===id);
+    const neighbor = programs.find(item=>item.id===target.id);
+    if (!entry || (target.id && !neighbor)) throw Error('La liste a changé. Réessaie le déplacement.');
+    const source = entry.group || '';
+    const destination = neighbor ? neighbor.group || '' : target.group;
+    const updated = {...entry};
+    if (destination) updated.group = destination;
+    else delete updated.group;
+    groups.set(source,groups.get(source).filter(item=>item.id!==id));
+    if (!groups.has(destination)) {
+      groups.set(destination,[]);
+      order.unshift(destination);
+    }
+    const members = groups.get(destination);
+    const index = neighbor ? members.indexOf(neighbor)+Number(target.after) : members.length;
+    members.splice(index,0,updated);
+  }
+  return order.flatMap(group=>groups.get(group));
+}
+
+async function moveProgram(pc, id, target, movingGroup) {
   if (savingProgramOrder) return;
   savingProgramOrder = true;
   try {
     const config = await api(pc,'/api/programs/config');
-    const entry = config.programs.find(item=>item.id===id);
-    const neighbor = config.programs.find(item=>item.id===target.id);
-    if (!entry || (target.id && !neighbor)) throw Error('La liste a changé. Réessaie le déplacement.');
-    const group = neighbor ? neighbor.group || '' : target.group;
-    const programs = config.programs.filter(item=>item.id!==id);
-    const index = neighbor ? programs.indexOf(neighbor) + Number(target.after) : programs.length;
-    const updated = {...entry};
-    if (group) updated.group = group;
-    else delete updated.group;
-    programs.splice(index,0,updated);
+    const programs = reorderedPrograms(config.programs,id,target,movingGroup);
     await api(pc,'/api/programs/config',{revision:config.revision,programs});
     const record = state.get(pc.id);
     if (record?.programs?.items) {
@@ -1058,16 +1077,18 @@ async function moveProgram(pc, id, target) {
   } finally {
     savingProgramOrder = false;
     render();
-    q('#content')?.querySelectorAll('[data-program-handle]').forEach(handle=>{
-      if (handle.dataset.programHandle===id && active===pc.id) handle.focus({preventScroll:true});
-    });
+    const attribute = movingGroup ? 'groupHandle' : 'programHandle';
+    const selector = movingGroup ? '[data-group-handle]' : '[data-program-handle]';
+    if (active===pc.id) [...q('#content').querySelectorAll(selector)]
+      .find(handle=>handle.dataset[attribute]===id)?.focus({preventScroll:true});
   }
 }
 
-function programHandle(pc, program, row) {
+function programHandle(pc, program, row, movingGroup = false) {
   const handle = el('button','⠿','program-drag-handle');
   handle.type='button';
-  handle.dataset.programHandle=program.id;
+  handle.dataset[movingGroup ? 'groupHandle' : 'programHandle']=program.id;
+  if (movingGroup) handle.onclick=event=>event.preventDefault();
   handle.title='Glisser pour déplacer';
   handle.setAttribute('aria-label','Déplacer ' + program.name + ' (flèches haut et bas pour réordonner)');
   handle.onkeydown = event=>{
@@ -1075,7 +1096,11 @@ function programHandle(pc, program, row) {
     if (!up && event.key!=='ArrowDown') return;
     event.preventDefault();
     const sibling = up ? row.previousElementSibling : row.nextElementSibling;
-    if (sibling?.dataset.programId) moveProgram(pc,program.id,{id:sibling.dataset.programId,after:!up});
+    if (movingGroup && sibling?.dataset.programSection) {
+      moveProgram(pc,program.id,{group:sibling.dataset.programSection,after:!up},true);
+    } else if (!movingGroup && sibling?.dataset.programId) {
+      moveProgram(pc,program.id,{id:sibling.dataset.programId,after:!up});
+    }
   };
   handle.onpointerdown = event=>{
     if (event.button!==0 || programDrag || savingProgramOrder) return;
@@ -1086,14 +1111,17 @@ function programHandle(pc, program, row) {
     let drop, highlight, frame, moved=false, x=startX, y=startY;
     function updateDrop() {
       highlight?.classList.remove('program-drop-before','program-drop-after','program-drop-group');
-      highlight = document.elementFromPoint(x,y)?.closest('[data-program-id],[data-program-group]');
+      const selector = movingGroup ? '[data-program-section]' : '[data-program-id],[data-program-group]';
+      highlight = document.elementFromPoint(x,y)?.closest(selector);
       drop = null;
       if (!highlight || highlight===row || !row.closest('.programs').contains(highlight)) return;
       const rect = highlight.getBoundingClientRect();
-      drop = highlight.dataset.programId
+      if (movingGroup) {
+        drop = {group:highlight.dataset.programSection,after:y > rect.top + rect.height / 2};
+      } else drop = highlight.dataset.programId
         ? {id:highlight.dataset.programId,after:y > rect.top + rect.height / 2}
         : {group:highlight.dataset.programGroup};
-      highlight.classList.add(drop.id ? (drop.after ? 'program-drop-after' : 'program-drop-before') : 'program-drop-group');
+      highlight.classList.add(movingGroup || drop.id ? (drop.after ? 'program-drop-after' : 'program-drop-before') : 'program-drop-group');
     }
     function autoScroll() {
       if (y < 60) window.scrollBy(0,-12);
@@ -1119,7 +1147,7 @@ function programHandle(pc, program, row) {
       row.classList.remove('program-dragging');
       highlight?.classList.remove('program-drop-before','program-drop-after','program-drop-group');
       programDrag=null;
-      if (end.type==='pointerup' && moved && drop) moveProgram(pc,program.id,drop);
+      if (end.type==='pointerup' && moved && drop) moveProgram(pc,program.id,drop,movingGroup);
       else if (moved) render();
     }
     handle.onpointerup=handle.onpointercancel=handle.onlostpointercapture=finish;
@@ -1155,12 +1183,17 @@ function renderPrograms(content, pc, record) {
     panel.append(el('p','Aucun programme configuré pour ce PC.','muted'));
   } else {
     if (!pc.control) panel.append(el('p','Ajoute un jeton d’appairage avec les droits de commande pour démarrer ou arrêter les programmes.','muted'));
-    const groups = groupPrograms(record.programs.items);
+    const groups = groupPrograms(record.programs.items).sort(([a],[b])=>Number(!!a)-Number(!!b));
     if (editable && groups.some(([name])=>name) && !groups.some(([name])=>!name)) groups.unshift(['',[]]);
     for (const [group, programs] of groups) {
       const section = group ? programGroup(group,programs.length,true,'detail:' + pc.id) : panel;
       if (group) {
-        if (editable) section.querySelector('summary').dataset.programGroup=group;
+        if (editable) {
+          const summary = section.querySelector('summary');
+          summary.dataset.programGroup=group;
+          section.dataset.programSection=group;
+          summary.prepend(programHandle(pc,{id:group,name:'le groupe '+group},section,true));
+        }
         if (editable) section.append(button('Modifier le groupe',()=>editProgramGroup(pc,group),'gear'));
         panel.append(section);
       } else if (editable && groups.length>1) {

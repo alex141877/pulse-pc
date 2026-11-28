@@ -138,3 +138,7 @@ html,.topology-panel{overflow-anchor:none}
 .program-row.program-drop-after{box-shadow:0 3px var(--green)}
 .program-drop-group{outline:2px solid var(--green);outline-offset:3px}
 .program-ungrouped{margin:12px 0 8px;padding:4px 0}
+
+.program-group>summary>.program-drag-handle{margin-right:8px}
+.program-group.program-drop-before{box-shadow:0 -3px var(--green)}
+.program-group.program-drop-after{box-shadow:0 3px var(--green)}
