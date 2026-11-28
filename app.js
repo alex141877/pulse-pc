@@ -155,6 +155,7 @@ async function poll() {
       }
     }));
     localStorage.setItem('pulsepc.lastSignals',JSON.stringify(lastSignals));
+    if (view === 'nodes') refreshCoordinator();
     render();
     if (view === 'nodes') for (const node of pcs.filter(item=>item.inTopology === true)) refreshPrograms(node);
     const pc = pcs.find(item => item.id === active);
@@ -298,6 +299,8 @@ function programIcon(program) {
 }
 function showTopologyPrograms(pc, trigger) {
   panelPc = pc.id;
+  q('#topology-panel-add').hidden = false;
+  q('#topology-panel-title').textContent = 'Applications';
   panelReturn = trigger;
   renderTopologyPanel();
   q('#topology-close').focus();
@@ -311,12 +314,13 @@ function closeTopologyPanel(restoreFocus = false) {
   panelReturn = null;
 }
 function renderTopologyPanel() {
+  if (panelPc === 'db' && view === 'nodes') return;
   const pc = pcs.find(item => item.id === panelPc && item.inTopology === true);
   if (view !== 'nodes' || !pc) {closeTopologyPanel();return;}
   const panel = q('#topology-panel');
   const record = state.get(pc.id);
   const items = topologyPrograms(pc);
-  const signature = JSON.stringify([pc.id,pc.name,pc.control !== '',record?.level,record?.data?.apiVersion,!!record?.programs,record?.programs?.error,items]);
+  const signature = JSON.stringify([pc.id,pc.name,pc.control !== '',record?.level,record?.data?.apiVersion,!!record?.programs,record?.programs?.error,coordinatorAssignments,items]);
   if (panelSignature === signature && !panel.hidden) return;
   panelSignature = signature;
   q('#topology-panel-pc').textContent = pc.name;
@@ -341,8 +345,9 @@ function renderTopologyPanel() {
     frame.append(programIcon(program));
     const text = el('div');
     const current = online ? program.state : 'unknown';
-    const status = el('small',undefined,current === 'on' ? 'green' : current === 'off' ? 'red' : 'offline');
-    status.append(el('span',undefined,'dot'),document.createTextNode(appStates[current] || 'Indisponible'));
+    const assigned = coordinatorAssigned(pc,program);
+    const status = el('small',undefined,assigned ? 'green' : 'muted');
+    status.append(el('span',undefined,'dot'),document.createTextNode((appStates[current] || 'Indisponible') + (assigned ? ' · Relais DB' : '')));
     text.append(el('strong',program.name),status);
     const gear = button('',()=>programEditor(pc,program.id),'gear');
     gear.className = 'topology-gear';
@@ -373,7 +378,7 @@ function topologyCard(pc, record, programs) {
         showTopologyPrograms(pc,event.currentTarget);
       });
       capsule.prepend(programIcon(program));
-      capsule.className = 'topology-capsule';
+      capsule.className = 'topology-capsule' + (coordinatorAssigned(pc,program) ? ' assigned' : '');
       capsule.title = program.name;
       apps.append(capsule);
     }
@@ -447,8 +452,9 @@ function createTopology(content) {
   const links = svgElement('svg',{class:'topology-links','aria-hidden':'true'});
   const upper = el('div',undefined,'topology-band');
   const lower = el('div',undefined,'topology-band');
-  const hub = el('div',undefined,'topology-hub');
-  hub.title = 'Coordinateur · représentation visuelle';
+  const hub = button('',openCoordinator);
+  hub.className = 'topology-hub';
+  hub.title = 'Configurer le coordinateur et les relais';
   hub.append(icon('disk'),el('strong','DB'));
   map.append(links,upper,hub,lower);
   root.append(header('Nœuds'),empty,map);
@@ -477,7 +483,7 @@ function renderNodes(content) {
     const programs = online ? topologyPrograms(pc).filter(program=>program.state === 'on') : [];
     const band = index < 2 ? board.upper : board.lower;
     let entry = board.cards.get(pc.id);
-    const signature = JSON.stringify([pc.name,record?.level,topologyPrograms(pc).length,programs]);
+    const signature = JSON.stringify([pc.name,record?.level,topologyPrograms(pc).length,coordinatorAssignments,programs]);
     if (entry?.signature !== signature) {
       const card = topologyCard(pc,record,programs);
       const highlight = active => board.paths.get(pc.id)?.classList.toggle('highlight',active);
@@ -528,7 +534,8 @@ function renderSettings(content) {
     const check = el('input');
     check.type = 'checkbox';
     check.checked = pc.inTopology === true;
-    check.onchange = () => {
+    check.onchange = async () => {
+      if (!check.checked && !(await canLeaveTopology(pc))) {check.checked=true;return;}
       pc.inTopology = check.checked;
       save();
     };
@@ -540,7 +547,8 @@ function renderSettings(content) {
   }
   content.append(panel);
 }
-function removePc(pc) {
+async function removePc(pc) {
+  if (pc.inTopology && !(await canLeaveTopology(pc))) return;
   if (!window.confirm('Supprimer « ' + pc.name + ' » de cette application ?')) return;
   const index = pcs.indexOf(pc);
   if (index === -1) return;

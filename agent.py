@@ -15,6 +15,8 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from coordinator import Coordinator
+from snapshots import Snapshots
 from programs import ConflictError, ProgramRegistry
 
 ETC = Path("/etc/pulsepc")
@@ -23,6 +25,8 @@ TOKEN = Path(os.getenv("PULSEPC_TOKEN_FILE", str(ETC / "token")))
 STATE = Path(os.getenv("STATE_DIRECTORY", "/var/lib/pulsepc")) / "history.json"
 SAMPLE_DB = STATE.with_name("samples.sqlite3")
 PROGRAMS = ProgramRegistry(ETC, STATE.parent)
+SNAPSHOTS = Snapshots(ETC,STATE.parent,PROGRAMS)
+COORDINATOR = Coordinator(STATE.parent, ETC)
 PERIODS = {"1h": (3600, 10), "24h": (86400, 240), "7d": (604800, 1800)}
 LOCK = threading.Lock()
 LATEST = None
@@ -117,7 +121,7 @@ def metrics():
         gpu = drm_gpu_usage() or gpu
     model = next((line.partition(":")[2].strip() for line in read("/proc/cpuinfo").splitlines()
                   if line.startswith("model name")), platform.machine())
-    return {"name": platform.node(), "os": platform.platform(), "uptime": duration(), "apiVersion": 5,
+    return {"name": platform.node(), "os": platform.platform(), "uptime": duration(), "apiVersion": 6,
             "cpu": {"usage": cpu_usage(), "name": model, "cores": os.cpu_count(), "load": round(os.getloadavg()[0], 2)},
             "memory": {"total": total, "used": used, "available": available, "free": free, "cached": cached},
             "disk": {"total": disk.f_blocks * disk.f_frsize, "used": used_disk, "available": available_disk,
@@ -239,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         request = urlsplit(self.path)
         name = "index.html" if request.path == "/" else request.path.lstrip("/")
-        if name in {"index.html", "app.js", "app.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "sw.js"}:
+        if name in {"index.html", "app.js", "coordinator.js", "app.css", "manifest.webmanifest", "icon-192.png", "icon-512.png", "sw.js"}:
             try:
                 content = Path(__file__).with_name(name).read_bytes()
             except OSError:
@@ -253,6 +257,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/health":
             return self.respond(200, {"ok": True})
+        if request.path == "/api/coordinator":
+            if not self.authorized(read(TOKEN)):
+                return self.respond(401, {"error":"Jeton de suivi refusé."})
+            return self.respond(200, COORDINATOR.overview())
         if request.path == "/api/programs/config":
             if not self.authorized(read(ETC / "control-token")):
                 return self.respond(401, {"error": "Jeton de commande refusé."})
@@ -279,7 +287,7 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200 if data else 503, data or {"error": "Première mesure en cours."})
 
     def do_POST(self):
-        if self.path not in {"/api/action", "/api/programs/config"}:
+        if self.path not in {"/api/action", "/api/programs/config", "/api/coordinator", "/api/snapshot"}:
             return self.respond(404, {"error": "Route inconnue."})
         if not self.authorized(read(ETC / "control-token")):
             return self.respond(401, {"error": "Jeton de commande refusé."})
@@ -287,7 +295,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(415, {"error": "JSON requis."})
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            limit = 65536 if self.path == "/api/programs/config" else 1024
+            limit = 65536 if self.path in {"/api/programs/config","/api/coordinator"} else 1024
             if not 0 < size <= limit:
                 raise ValueError()
             data = json.loads(self.rfile.read(size))
@@ -295,6 +303,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError()
         except (ValueError, UnicodeError):
             return self.respond(400, {"error": "Requête invalide."})
+        if self.path == "/api/snapshot":
+            try:
+                return self.respond(200, SNAPSHOTS.request(data))
+            except ValueError as error:
+                return self.respond(422, {"error":str(error)})
+        if self.path == "/api/coordinator":
+            try:
+                COORDINATOR.configure(data)
+                return self.respond(200, {"ok": True})
+            except (ValueError, TypeError, KeyError) as error:
+                return self.respond(422, {"error": str(error)})
         if self.path == "/api/programs/config":
             try:
                 return self.respond(200, PROGRAMS.save(data))
@@ -349,5 +368,6 @@ if __name__ == "__main__":
         for column in ("load", "gpu"):
             if column not in columns:
                 db.execute(f"ALTER TABLE samples ADD COLUMN {column} REAL")
+    threading.Thread(target=COORDINATOR.run, daemon=True).start()
     threading.Thread(target=sample_loop, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

@@ -25,9 +25,12 @@ if [ -f "$BASE/agent.py" ]; then
   backup=$(mktemp "$BASE/agent.py.backup.XXXXXX")
   install -m 0600 "$BASE/agent.py" "$backup"
 fi
-for asset in index.html app.css app.js manifest.webmanifest icon-192.png icon-512.png sw.js; do
+for asset in index.html app.css app.js coordinator.js manifest.webmanifest icon-192.png icon-512.png sw.js; do
   if [ -f "$asset" ]; then install -m 0644 "$asset" "$BASE/$asset"; fi
 done
+install -m 0644 b2_setup.py "$BASE/b2_setup.py"
+install -m 0644 snapshots.py "$BASE/snapshots.py"
+install -m 0644 coordinator.py "$BASE/coordinator.py"
 install -m 0644 programs.py "$BASE/programs.py"
 if [ -f pair.py ]; then install -m 0644 pair.py "$BASE/pair.py"; fi
 install -m 0644 agent.py "$BASE/agent.py.new"

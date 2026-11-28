@@ -57,3 +57,28 @@ La charge système et le GPU ont leurs propres graphiques. La courbe GPU appara�
 - Android avec JDK 17, Gradle 8.9 et SDK 35 : configurer `PULSEPC_KEYSTORE` et `PULSEPC_KEYPASS`, puis lancer `gradle -p android assembleRelease`. Publier l'APK signé sous le nom `PulsePC-Android.apk`. Conserver la même clé de signature à chaque version et incrémenter `versionCode`. L'ancienne APK de débogage peut nécessiter une désinstallation, qui efface notamment la liste locale des PC.
 - Windows x64 : copier `index.html`, `app.css`, `app.js`, `manifest.webmanifest` et les icônes PNG dans `desktop/ui`, puis lancer `npm ci` et `npm run dist` depuis `desktop`. L'installateur NSIS et ses métadonnées sont dans `desktop/dist`.
 - Pour distribuer une mise à jour, créer une GitHub Release publique taguée `vMAJEUR.MINEUR.CORRECTIF` sur `alex141877/pulse-pc` avec l'APK, l'EXE, `latest.yml` et le fichier `.blockmap` s'il est produit. Windows télécharge la mise à jour et l'installe à la fermeture. Android vérifie les versions au lancement, télécharge automatiquement les APK plus récents et laisse Android confirmer l'installation.
+
+## Coordinateur Debian
+
+Dans Nœuds, clique sur DB, choisis le Debian qui restera allumé et sélectionne une application installée sur au moins deux participants. Chaque client peut sélectionner le même coordinateur pour retrouver les règles partagées. Les priorités commencent à 1 pour la source. Chaque règle cible un seul programme par participant. Les jetons des participants sont conservés dans le répertoire privé du service sur le coordinateur. Désactiver une règle laisse le programme dans son état actuel. Pour changer de coordinateur, retirer les règles sur le précédent, puis les recréer sur le nouveau. Un seul coordinateur doit gérer une application donnée. Désactiver son lancement automatique au démarrage sur les hôtes de secours.
+
+Le coordinateur continue avec le téléphone et le client Windows fermés. Il vérifie l’état du processus avant de démarrer la destination. Une coupure réseau laisse le relais en attente. Pour autoriser un relais hors ligne, installer sur le coordinateur un vérificateur exécutable administré localement sous `/etc/pulsepc/fence/<nom-dns-tailscale-complet>`. Le code de sortie 0 doit confirmer par un dispositif indépendant que l’ancien hôte est isolé et ne pourra pas redémarrer le programme. Une simple absence de ping est insuffisante. En cas de démarrage ambigu, vérifier l’état sur les machines avant de recréer la règle.
+
+Pour afficher le stockage B2, installer rclone sur le coordinateur puis lancer l’assistant dans le terminal Debian. Utiliser une clé limitée au bucket privé dédié à PulsePC. La jauge indique la taille des objets et versions de ce bucket sur un budget de 10 Go.
+
+```sh
+sudo apt-get install rclone
+sudo python3 /opt/pulsepc/b2_setup.py
+```
+
+### Transférer les fichiers d’une application
+
+Configurer B2 sur chaque participant au transfert. Dans `/etc/pulsepc/snapshot-apps.json`, associer l’identifiant local du programme PulsePC (visible dans son export JSON) à un dossier de données dédié, au compte Unix propriétaire et à une clé de sauvegarde commune aux deux PC. Exemple :
+
+```json
+{"p-id-local":{"directory":"/srv/pulsepc-data/minecraft/world","user":"minecraft","key":"monde-minecraft"}}
+```
+
+Utiliser un dossier réel appartenant au compte de l’application. Son parent doit être accessible en écriture au service PulsePC. Avec le durcissement systemd de l’agent, autoriser ce parent dédié dans une surcharge de pulsepc.service via `ReadWritePaths=/srv/pulsepc-data/minecraft` sous `[Service]`, puis recharger systemd et redémarrer PulsePC. Utiliser Debian avec Python 3.12+ ou un Python disposant du filtre d’extraction tar `data`. Installer le programme et créer son dossier sur le PC de secours. La sauvegarde couvre le contenu de ce dossier. Prévoir de la place pour l’archive dans /var/lib/pulsepc et les données restaurées à côté du dossier cible.
+
+Dans la règle de relais, saisir la clé commune et l’âge maximal accepté. Le coordinateur attend l’arrêt du programme, publie l’archive sous `pulsepc/<clé>/latest.tar.gz`, puis la destination télécharge, extrait et échange son dossier avec les données restaurées avant le démarrage. La restauration remplace le contenu du dossier dédié. Sans clé de sauvegarde, le relais convient aux applications sans données locales ou avec stockage partagé. Configurer dans B2 la rétention de la dernière version. Une panne soudaine nécessite une archive suffisamment récente déjà publiée et la confirmation d’isolement de l’ancienne machine. Pour garantir une sauvegarde périodique entre les relais, prévoir un mécanisme de sauvegarde cohérent avec le programme.

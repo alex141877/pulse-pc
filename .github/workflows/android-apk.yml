@@ -5,6 +5,7 @@ on:
     paths:
       - 'index.html'
       - 'app.*'
+      - 'coordinator.js'
       - 'android/**'
       - 'desktop/**'
       - 'icon-*.png'
@@ -65,7 +66,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force desktop/ui | Out-Null
-          Copy-Item index.html,app.css,app.js,manifest.webmanifest,icon-192.png,icon-512.png desktop/ui
+          Copy-Item index.html,app.css,app.js,coordinator.js,manifest.webmanifest,icon-192.png,icon-512.png desktop/ui
       - name: Build Windows installer
         working-directory: desktop
         env:
