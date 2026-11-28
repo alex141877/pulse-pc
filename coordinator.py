@@ -49,9 +49,11 @@ class Coordinator:
     @staticmethod
     def schema(db):
         db.row_factory = sqlite3.Row
+        db.execute("CREATE TABLE IF NOT EXISTS handoffs (rule INTEGER PRIMARY KEY, former_owner TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS start_attempts (rule INTEGER PRIMARY KEY, attempted REAL)")
         db.execute("CREATE TABLE IF NOT EXISTS triggers (rule INTEGER PRIMARY KEY, started REAL, observed REAL)")
         db.execute("CREATE TABLE IF NOT EXISTS checkpoints (rule INTEGER PRIMARY KEY, job TEXT, completed INTEGER, message TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS restore_failures (rule INTEGER, target TEXT, failed REAL, PRIMARY KEY(rule,target))")
         db.execute("CREATE TABLE IF NOT EXISTS transfers (rule INTEGER PRIMARY KEY, target TEXT, job TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY, config TEXT, owner TEXT, phase TEXT, message TEXT)")
         return db
@@ -97,9 +99,11 @@ class Coordinator:
             if data.get("remove") is not None:
                 db.execute("DELETE FROM rules WHERE id=?", (int(data["remove"]),))
                 db.execute("DELETE FROM checkpoints WHERE rule=?", (int(data["remove"]),))
+                db.execute("DELETE FROM restore_failures WHERE rule=?", (int(data["remove"]),))
                 db.execute("DELETE FROM transfers WHERE rule=?", (int(data["remove"]),))
                 db.execute("DELETE FROM triggers WHERE rule=?", (int(data["remove"]),))
                 db.execute("DELETE FROM start_attempts WHERE rule=?", (int(data["remove"]),))
+                db.execute("DELETE FROM handoffs WHERE rule=?", (int(data["remove"]),))
                 return
             peers = data.get("peers")
             name = data.get("name")
@@ -176,34 +180,103 @@ class Coordinator:
                 db.assert_current(30)
             return remote(peer,path,data)
 
+        def source_isolated(address, observation):
+            if observation is not None:
+                return observation[1] == "off"
+            fence = self.etc / "fence" / urlsplit(address).hostname
+            if not fence.is_file():
+                return False
+            if isinstance(db, SharedConnection):
+                db.assert_current(35)
+            return subprocess.run([str(fence)],timeout=30).returncode == 0
+
         def schedule_start(message, host=owner):
             with db:
                 db.execute("DELETE FROM triggers WHERE rule=?", (key,))
                 db.execute("DELETE FROM start_attempts WHERE rule=?", (key,))
+                if host != owner:
+                    db.execute("INSERT OR REPLACE INTO handoffs VALUES(?,?)", (key,owner))
                 db.execute("UPDATE rules SET phase='starting',owner=?,message=? WHERE id=?", (host,message,key))
 
         if row["phase"] == "starting":
             if obs and obs[1] == "on":
                 with db:
                     db.execute("UPDATE checkpoints SET job=NULL WHERE rule=?", (key,))
+                    db.execute("DELETE FROM restore_failures WHERE rule=?", (key,))
+                    db.execute("DELETE FROM transfers WHERE rule=?", (key,))
+                    db.execute("DELETE FROM handoffs WHERE rule=?", (key,))
                 update("Relais confirmé sur " + source["name"])
             elif obs and obs[1] == "off":
                 attempt = db.execute("SELECT attempted FROM start_attempts WHERE rule=?", (key,)).fetchone()
                 now = time.time()
                 if not attempt or not 0 <= now - attempt["attempted"] < 45:
+                    handoff = db.execute("SELECT former_owner FROM handoffs WHERE rule=?", (key,)).fetchone()
+                    if handoff:
+                        previous = next(p for p in peers if p["url"] == handoff["former_owner"])
+                        if not source_isolated(previous["url"],sample(previous)):
+                            update("Démarrage en attente de l’isolement de la source.","starting")
+                            return
                     with db:
                         db.execute("INSERT OR REPLACE INTO start_attempts VALUES(?,?)", (key,now))
                     command(source,"/api/action",dict(action="program-start",target=source["program"]))
                     update("Démarrage envoyé. Attente de confirmation.","starting")
             elif obs is None and (cfg.get("alwaysOn") or cfg["trigger"] == "offline"):
+                handoff = db.execute("SELECT former_owner FROM handoffs WHERE rule=?", (key,)).fetchone()
+                if handoff:
+                    previous = next(p for p in peers if p["url"] == handoff["former_owner"])
+                    if not source_isolated(previous["url"],sample(previous)):
+                        update("Les hôtes du relais sont à vérifier.","starting")
+                        return
                 update("L’hôte attribué est injoignable. Surveillance reprise.")
             return
 
         def snapshot(peer,operation,job,check=False):
             return command(peer,"/api/snapshot",dict(job=job,program=peer["program"],operation=operation,
                           key=cfg["backup"],maxAge=cfg["maxAge"],check=check))["state"]
+        def select_destination():
+            cooldown = max(60, cfg["minutes"] * 60)
+            recent = {result["target"] for result in db.execute(
+                "SELECT target FROM restore_failures WHERE rule=? AND failed>?", (key,time.time()-cooldown))}
+            choices = []
+            for peer in peers:
+                if peer["url"] == owner:
+                    continue
+                result = sample(peer)
+                if result and result[1] == "on":
+                    return None, "Deux instances détectées. Vérification nécessaire.", "blocked"
+                if not result or result[1] != "off" or result[0]["status"]["level"] == "red" or peer["url"] in recent:
+                    continue
+                m = result[0]
+                choices.append(((m["cpu"]["usage"] or 0) + 100*m["memory"]["used"]/max(1,m["memory"]["total"]),peer))
+            if cfg["mode"] == "free":
+                choices.sort(key=lambda item:item[0])
+            for _,peer in choices:
+                try:
+                    if not cfg.get("backup") or snapshot(peer,"restore",uuid.uuid4().hex,True) == "ready":
+                        return peer, "", ""
+                except ClusterUnavailable:
+                    raise
+                except (OSError,ValueError,KeyError):
+                    continue
+            return None, "Aucune destination prête. Nouvelle tentative prévue.", row["phase"]
+
+        def retry_restore(dest, reason):
+            with db:
+                db.execute("INSERT OR REPLACE INTO restore_failures VALUES(?,?,?)", (key,dest["url"],time.time()))
+                db.execute("DELETE FROM transfers WHERE rule=?", (key,))
+            update(reason, "restore")
+
         if row["phase"] in ("publish","restore"):
             transfer=db.execute("SELECT target,job FROM transfers WHERE rule=?",(key,)).fetchone()
+            if transfer is None:
+                dest,message,phase = select_destination()
+                if dest is None:
+                    update(message,phase)
+                    return
+                with db:
+                    db.execute("INSERT INTO transfers VALUES(?,?,?)",(key,dest["url"],uuid.uuid4().hex))
+                update("Restauration prévue sur " + dest["name"],"restore")
+                return
             dest=next(p for p in peers if p["url"]==transfer["target"])
             publishing=row["phase"]=="publish"
             if publishing and obs is None:
@@ -211,16 +284,36 @@ class Coordinator:
                 return
             if not publishing:
                 target_sample=sample(dest)
-                if not target_sample or target_sample[1]!="off":
+                if not target_sample:
+                    retry_restore(dest, dest["name"] + " est injoignable. Recherche d’un autre PC.")
                     return
-            status=snapshot(source if publishing else dest,row["phase"],transfer["job"])
+                if target_sample[1] == "on":
+                    update("La destination exécute déjà l’application. Vérification nécessaire.","blocked")
+                    return
+                if target_sample[1] != "off":
+                    return
+            try:
+                status=snapshot(source if publishing else dest,row["phase"],transfer["job"])
+            except ClusterUnavailable:
+                raise
+            except (OSError,ValueError,KeyError):
+                if publishing:
+                    raise
+                retry_restore(dest, "La restauration n’est pas joignable sur " + dest["name"] + ".")
+                return
             if status=="failed":
-                update("Échec du transfert de fichiers. Vérifie les données et les journaux Debian.","blocked")
+                if publishing:
+                    update("Échec de la publication. Vérifie la sauvegarde sur la source.","blocked")
+                else:
+                    retry_restore(dest, "La restauration a échoué sur " + dest["name"] + ". Recherche d’un autre PC.")
             if status!="done": return
             if publishing:
                 with db:
                     db.execute("UPDATE transfers SET job=? WHERE rule=?",(uuid.uuid4().hex,key))
                     db.execute("UPDATE rules SET phase='restore', message='Restauration sur le PC de secours.' WHERE id=?",(key,))
+                return
+            if not source_isolated(owner,obs):
+                update("Fichiers restaurés. Démarrage en attente de l’isolement de la source.","restore")
                 return
             schedule_start("Fichiers restaurés. Démarrage prévu.",dest["url"])
             return
@@ -260,31 +353,14 @@ class Coordinator:
             if now - started < cfg["minutes"]*60:
                 update("Condition en cours depuis %d s." % (now-started))
                 return
-        choices = []
-        for peer in peers:
-            if peer["url"] == owner:
-                continue
-            result = sample(peer)
-            if result and result[1] == "off" and result[0]["status"]["level"] != "red":
-                m = result[0]
-                choices.append(((m["cpu"]["usage"] or 0) + 100*m["memory"]["used"]/max(1,m["memory"]["total"]),peer))
-            elif result and result[1] == "on":
-                update("Deux instances détectées. Intervention requise.", "blocked")
-                return
-        if not choices:
-            update("Aucune destination disponible.",row["phase"])
+        dest,message,phase = select_destination()
+        if dest is None:
+            update(message,phase)
             return
-        dest = (min(choices,key=lambda item:item[0]) if cfg["mode"]=="free" else choices[0])[1]
-        if cfg.get("backup"):
-            snapshot(dest,"restore",uuid.uuid4().hex,True)
-            if obs: snapshot(source,"publish",uuid.uuid4().hex,True)
+        if cfg.get("backup") and obs:
+            snapshot(source,"publish",uuid.uuid4().hex,True)
         if obs is None:
-            # A timeout never proves that the previous writer has stopped.
-            host = urlsplit(owner).hostname
-            fence = self.etc / "fence" / host
-            if fence.is_file() and isinstance(db, SharedConnection):
-                db.assert_current(35)
-            if not fence.is_file() or subprocess.run([str(fence)],timeout=30).returncode:
+            if not source_isolated(owner,obs):
                 update("Source injoignable. Attente de confirmation de son arrêt.",row["phase"])
                 return
         elif obs[1] == "on":
