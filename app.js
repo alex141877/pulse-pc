@@ -325,6 +325,7 @@ function renderTopologyPanel() {
   panelSignature = signature;
   q('#topology-panel-pc').textContent = pc.name;
   const list = q('#topology-panel-apps');
+  const scrollTop = panel.scrollTop;
   list.replaceChildren();
   const online = record?.level && !['offline','waiting'].includes(record.level);
   const canEdit = online && pc.control && record?.data?.apiVersion >= 5;
@@ -361,6 +362,7 @@ function renderTopologyPanel() {
     }
   }
   panel.hidden = false;
+  panel.scrollTop = scrollTop;
 }
 function topologyCard(pc, record, programs) {
   const level = record?.level || 'waiting';
@@ -1028,7 +1030,9 @@ function renderPrograms(content, pc, record) {
         identity.append(icon('apps'),info);
         const pending = programActions.has(pc.id + ':' + program.id);
         const toggle = button(program.state === 'on' ? 'Arrêter' : 'Démarrer',()=>toggleProgram(pc,program));
-        toggle.disabled = !pc.control || pending || !['on','off'].includes(program.state);
+        toggle.disabled = !pc.control || !['on','off'].includes(program.state);
+        toggle.setAttribute('aria-disabled', String(pending));
+        toggle.dataset.programAction = program.id;
         const status = el('span',pending ? 'En cours' : programLabels[program.state] || 'Indisponible','program-status');
         const controls=el('div',undefined,'actions program-controls');
         controls.append(toggle);
@@ -1136,9 +1140,14 @@ function renderDetail(content,pc) {
   } else logs.append(el('small','Aucun événement disponible.'));
   content.append(logs);
 }
+let renderedScreen;
 function render() {
   if (document.querySelector('dialog[open]')) return;
   const content = q('#content');
+  const screen = JSON.stringify([view, view === 'detail' ? active : '', view === 'detail' ? detailSection : '']);
+  const scroll = document.scrollingElement;
+  const scrollTop = renderedScreen === screen ? scroll.scrollTop : null;
+  renderedScreen = screen;
   for (const item of document.querySelectorAll('nav button')) {
     if (item.dataset.view === (view === 'detail' ? 'overview' : view)) item.setAttribute('aria-current','page');
     else item.removeAttribute('aria-current');
@@ -1146,6 +1155,7 @@ function render() {
   if (view === 'nodes') {
     if (!topology?.root.isConnected) content.replaceChildren();
     renderNodes(content);
+    if (scrollTop !== null) scroll.scrollTop = scrollTop;
     return;
   }
   if (topology) {
@@ -1153,14 +1163,20 @@ function render() {
     topology = null;
   }
   closeTopologyPanel();
-  const focused = content.contains(document.activeElement) && document.activeElement.tagName === 'BUTTON'
-    ? Array.from(content.querySelectorAll('button')).indexOf(document.activeElement) : -1;
-  content.replaceChildren();
+  const focused = content.contains(document.activeElement) ? document.activeElement : null;
+  const buttonIndex = [...content.querySelectorAll('button')].indexOf(focused);
+  const programId = focused?.dataset.programAction;
+  const next = document.createDocumentFragment();
   const pc = pcs.find(item => item.id === active);
-  if (view === 'detail' && pc) renderDetail(content,pc);
-  else if (view === 'settings') renderSettings(content);
-  else renderOverview(content);
-  if (focused >= 0) content.querySelectorAll('button')[focused]?.focus({preventScroll:true});
+  if (view === 'detail' && pc) renderDetail(next,pc);
+  else if (view === 'settings') renderSettings(next);
+  else renderOverview(next);
+  content.replaceChildren(next);
+  const replacement = programId
+    ? [...content.querySelectorAll('[data-program-action]')].find(button=>button.dataset.programAction===programId)
+    : content.querySelectorAll('button')[buttonIndex];
+  replacement?.focus({preventScroll:true});
+  if (scrollTop !== null) scroll.scrollTop = scrollTop;
 }
 
 async function send(pc, action) {

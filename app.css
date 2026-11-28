@@ -11,7 +11,7 @@ h1{font-size:clamp(30px,4vw,44px);letter-spacing:-.025em;margin:0}h2,h3,p{margin
 .title,.pane-heading,.settings-row{justify-content:space-between}.title,.crumbs{margin-bottom:16px}.crumbs button{padding:0;border:0;background:none;color:var(--green)}
 .title-group{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.uptime{margin-top:3px;color:var(--muted)}
 button,input,select{font:inherit;color:inherit;border:1px solid var(--line);border-radius:8px;background:#192936;padding:8px 12px}
-button{cursor:pointer;min-height:37px}button:hover:not(:disabled){border-color:var(--green)}button:disabled{opacity:.45;cursor:default}:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+button{cursor:pointer;min-height:37px}button:hover:not(:disabled){border-color:var(--green)}button:disabled,button[aria-disabled=true]{opacity:.45;cursor:default}:focus-visible{outline:2px solid var(--green);outline-offset:2px}
 .primary{background:#133b35;border-color:#4de7ba;color:#e4fff6}
 .panel,.card,.summary{border:1px solid var(--line);border-radius:13px;background:linear-gradient(145deg,#14212c,var(--panel));padding:16px;min-width:0;overflow-wrap:anywhere}
 .summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));padding:14px 6px;margin:0 0 22px}
@@ -125,3 +125,5 @@ textarea{width:100%;resize:vertical;font:inherit;color:inherit;border:1px solid 
 .program-group summary{cursor:pointer;font-weight:650;overflow-wrap:anywhere}
 .program-group[open]>summary{margin-bottom:8px}
 .program-group>.program-check,.program-group>button{margin-bottom:6px}
+
+html,.topology-panel{overflow-anchor:none}

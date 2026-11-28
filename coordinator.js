@@ -38,7 +38,9 @@ function openCoordinator(event) {
 }
 function drawCoordinator() {
   const pc = coordinatorPc();
-  q('#topology-panel').hidden = false;
+  const panel = q('#topology-panel');
+  const scrollTop = panel.scrollTop;
+  panel.hidden = false;
   q('#topology-panel-title').textContent = 'DB';
   q('#topology-panel-pc').textContent = pc?.name || 'Choisir le coordinateur';
   const list = q('#topology-panel-apps');
@@ -80,6 +82,7 @@ function drawCoordinator() {
   const add=q('#topology-panel-add');
   add.hidden=false;add.disabled=!pc?.control || !coordinatorData;
   add.textContent='Ajouter une application';add.onclick=()=>coordinatorEditor(pc);
+  panel.scrollTop = scrollTop;
 }
 function coordinatorEditor(coordinator) {
   const body=dialogBody('Relayer une application');
