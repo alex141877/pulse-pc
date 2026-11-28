@@ -44,12 +44,17 @@
   <pre><code id="install-code">sudo apt-get update
 sudo apt-get install -y git python3
 pulsepc_dir=$(mktemp -d)
-git clone --depth 1 --branch v2.8.0 https://github.com/alex141877/pulse-pc.git "$pulsepc_dir"
+git clone --depth 1 --branch v2.8.1 https://github.com/alex141877/pulse-pc.git "$pulsepc_dir"
 sudo sh "$pulsepc_dir/install-debian.sh" --enable-power
 sudo tailscale serve status</code></pre>
   <button id="copy-install" type="button">Copier l’installation</button>
-  <p class="muted">Si aucun service Serve n’est configuré sur ce PC :</p>
-  <pre><code>sudo tailscale serve --bg http://127.0.0.1:8765</code></pre>
+  <p class="muted">Configure l’accès privé PulsePC. La commande réutilise son adresse si elle existe, sinon elle vérifie que le port 9443 est libre.</p>
+  <pre><code id="serve-code">sudo python3 /opt/pulsepc/pair.py --configure-serve</code></pre>
+  <button id="copy-serve" type="button">Copier la configuration Tailscale</button>
+  <p class="muted">Avec ton compte Debian habituel, affiche l’adresse à coller dans le champ SSH.</p>
+  <pre><code id="ssh-code">printf '%s@' "$(whoami)"
+tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))'</code></pre>
+  <button id="copy-ssh" type="button">Copier la commande SSH</button>
   <p class="muted">Génère ensuite le jeton à coller dans PulsePC :</p>
   <pre><code id="pair-code">sudo python3 /opt/pulsepc/pair.py</code></pre>
   <button id="copy-pair" type="button">Copier la commande</button>

@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from contextlib import closing
+from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 class NoRedirect(HTTPRedirectHandler):
@@ -72,8 +73,10 @@ class Coordinator:
             for p in peers:
                 if not isinstance(p,dict) or not all(isinstance(p.get(k),str) and 0 < len(p[k]) <= 1024 for k in ("name","url","program","token","control")):
                     raise ValueError("Appairage incomplet.")
-                if not re.fullmatch(r"https://[a-z0-9.-]+\.ts\.net",p["url"]) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}",p["program"]):
+                if not re.fullmatch(r"https://[a-z0-9.-]+\.ts\.net(?::[0-9]{1,5})?",p["url"]) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}",p["program"]):
                     raise ValueError("Adresse Tailscale ou programme invalide.")
+                if urlsplit(p["url"]).port == 0:
+                    raise ValueError("Port HTTPS invalide.")
             if len({p["url"] for p in peers}) != len(peers):
                 raise ValueError("Un PC apparaît plusieurs fois.")
             mode, trigger = data.get("mode"), data.get("trigger")
@@ -165,7 +168,7 @@ class Coordinator:
             if obs: snapshot(source,"publish",uuid.uuid4().hex,True)
         if obs is None:
             # A timeout never proves that the previous writer has stopped.
-            host = owner.split("//")[1]
+            host = urlsplit(owner).hostname
             fence = self.etc / "fence" / host
             if not fence.is_file() or subprocess.run([str(fence)],timeout=30).returncode:
                 update("Source injoignable. Attente de confirmation de son arrêt.",row["phase"])

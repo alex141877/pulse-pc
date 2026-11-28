@@ -1374,6 +1374,8 @@ async function copySetup(selector) {
 q('#setup-tab').onclick = () => showSetup(true);
 q('#connect-tab').onclick = q('#setup-next').onclick = () => showSetup(false);
 q('#setup-cancel').onclick = () => q('#editor').close();
+q('#copy-serve').onclick = () => copySetup('#serve-code');
+q('#copy-ssh').onclick = () => copySetup('#ssh-code');
 q('#copy-install').onclick = () => copySetup('#install-code');
 q('#copy-pair').onclick = () => copySetup('#pair-code');
 
