@@ -1025,6 +1025,108 @@ function importPrograms(pc) {
 }
 
 
+let programDrag;
+let savingProgramOrder = false;
+
+async function moveProgram(pc, id, target) {
+  if (savingProgramOrder) return;
+  savingProgramOrder = true;
+  try {
+    const config = await api(pc,'/api/programs/config');
+    const entry = config.programs.find(item=>item.id===id);
+    const neighbor = config.programs.find(item=>item.id===target.id);
+    if (!entry || (target.id && !neighbor)) throw Error('La liste a changé. Réessaie le déplacement.');
+    const group = neighbor ? neighbor.group || '' : target.group;
+    const programs = config.programs.filter(item=>item.id!==id);
+    const index = neighbor ? programs.indexOf(neighbor) + Number(target.after) : programs.length;
+    const updated = {...entry};
+    if (group) updated.group = group;
+    else delete updated.group;
+    programs.splice(index,0,updated);
+    await api(pc,'/api/programs/config',{revision:config.revision,programs});
+    const record = state.get(pc.id);
+    if (record?.programs?.items) {
+      const statuses = new Map(record.programs.items.map(item=>[item.id,item]));
+      record.programs.items = programs.filter(item=>statuses.has(item.id))
+        .map(item=>({...statuses.get(item.id),group:item.group || ''}));
+    }
+    q('#feedback').textContent = 'Ordre enregistré.';
+    await refreshPrograms(pc,true);
+  } catch (error) {
+    q('#feedback').textContent = error.message;
+    await refreshPrograms(pc,true);
+  } finally {
+    savingProgramOrder = false;
+    render();
+    q('#content')?.querySelectorAll('[data-program-handle]').forEach(handle=>{
+      if (handle.dataset.programHandle===id && active===pc.id) handle.focus({preventScroll:true});
+    });
+  }
+}
+
+function programHandle(pc, program, row) {
+  const handle = el('button','⠿','program-drag-handle');
+  handle.type='button';
+  handle.dataset.programHandle=program.id;
+  handle.title='Glisser pour déplacer';
+  handle.setAttribute('aria-label','Déplacer ' + program.name + ' (flèches haut et bas pour réordonner)');
+  handle.onkeydown = event=>{
+    const up = event.key==='ArrowUp';
+    if (!up && event.key!=='ArrowDown') return;
+    event.preventDefault();
+    const sibling = up ? row.previousElementSibling : row.nextElementSibling;
+    if (sibling?.dataset.programId) moveProgram(pc,program.id,{id:sibling.dataset.programId,after:!up});
+  };
+  handle.onpointerdown = event=>{
+    if (event.button!==0 || programDrag || savingProgramOrder) return;
+    const pointer = event.pointerId;
+    const startX = event.clientX, startY = event.clientY;
+    handle.setPointerCapture(pointer);
+    programDrag = {pc:pc.id};
+    let drop, highlight, frame, moved=false, x=startX, y=startY;
+    function updateDrop() {
+      highlight?.classList.remove('program-drop-before','program-drop-after','program-drop-group');
+      highlight = document.elementFromPoint(x,y)?.closest('[data-program-id],[data-program-group]');
+      drop = null;
+      if (!highlight || highlight===row || !row.closest('.programs').contains(highlight)) return;
+      const rect = highlight.getBoundingClientRect();
+      drop = highlight.dataset.programId
+        ? {id:highlight.dataset.programId,after:y > rect.top + rect.height / 2}
+        : {group:highlight.dataset.programGroup};
+      highlight.classList.add(drop.id ? (drop.after ? 'program-drop-after' : 'program-drop-before') : 'program-drop-group');
+    }
+    function autoScroll() {
+      if (y < 60) window.scrollBy(0,-12);
+      else if (y > window.innerHeight-60) window.scrollBy(0,12);
+      updateDrop();
+      frame=requestAnimationFrame(autoScroll);
+    }
+    handle.onpointermove = motion=>{
+      if (motion.pointerId!==pointer) return;
+      x=motion.clientX;y=motion.clientY;
+      if (!moved && Math.hypot(x-startX,y-startY)<5) return;
+      if (!moved) {
+        moved=true;
+        row.classList.add('program-dragging');
+        autoScroll();
+      }
+      updateDrop();
+    };
+    function finish(end) {
+      if (end.pointerId!==pointer) return;
+      cancelAnimationFrame(frame);
+      handle.onpointermove=handle.onpointerup=handle.onpointercancel=handle.onlostpointercapture=null;
+      row.classList.remove('program-dragging');
+      highlight?.classList.remove('program-drop-before','program-drop-after','program-drop-group');
+      programDrag=null;
+      if (end.type==='pointerup' && moved && drop) moveProgram(pc,program.id,drop);
+      else if (moved) render();
+    }
+    handle.onpointerup=handle.onpointercancel=handle.onlostpointercapture=finish;
+  };
+  return handle;
+}
+
 function renderPrograms(content, pc, record) {
   const panel = el('section',undefined,'panel programs');
   const toolbar=el('div',undefined,'pane-heading programs-toolbar');
@@ -1053,20 +1155,28 @@ function renderPrograms(content, pc, record) {
     panel.append(el('p','Aucun programme configuré pour ce PC.','muted'));
   } else {
     if (!pc.control) panel.append(el('p','Ajoute un jeton d’appairage avec les droits de commande pour démarrer ou arrêter les programmes.','muted'));
-    for (const [group, programs] of groupPrograms(record.programs.items)) {
+    const groups = groupPrograms(record.programs.items);
+    if (editable && groups.some(([name])=>name) && !groups.some(([name])=>!name)) groups.unshift(['',[]]);
+    for (const [group, programs] of groups) {
       const section = group ? programGroup(group,programs.length,true,'detail:' + pc.id) : panel;
       if (group) {
+        if (editable) section.querySelector('summary').dataset.programGroup=group;
         if (editable) section.append(button('Modifier le groupe',()=>editProgramGroup(pc,group),'gear'));
         panel.append(section);
+      } else if (editable && groups.length>1) {
+        const ungrouped = el('h3','Sans groupe','program-ungrouped');
+        ungrouped.dataset.programGroup='';
+        panel.append(ungrouped);
       }
       for (const program of programs) {
         const row = el('div',undefined,'program-row program-' + program.state);
+        row.dataset.programId=program.id;
         const identity = el('div',undefined,'program-name');
         const info = el('div');
         const type = {docker:'Docker',systemd:'Service Debian',custom:'Commandes personnalisées'};
         info.append(el('strong',program.name),el('small',type[program.kind] || program.kind));
         if (program.note) info.append(el('small',program.note));
-        identity.append(icon('apps'),info);
+        identity.append(editable ? programHandle(pc,program,row) : icon('apps'),info);
         const pending = programActions.has(pc.id + ':' + program.id);
         const toggle = button(program.state === 'on' ? 'Arrêter' : 'Démarrer',()=>toggleProgram(pc,program));
         toggle.disabled = !pc.control || !['on','off'].includes(program.state);
@@ -1182,6 +1292,7 @@ function renderDetail(content,pc) {
 let renderedScreen;
 function render() {
   if (document.querySelector('dialog[open]')) return;
+  if (programDrag?.pc===active && view==='detail' && detailSection==='programs') return;
   const content = q('#content');
   const screen = JSON.stringify([view, view === 'detail' ? active : '', view === 'detail' ? detailSection : '']);
   const scroll = document.scrollingElement;
