@@ -142,3 +142,9 @@ html,.topology-panel{overflow-anchor:none}
 .program-group>summary>.program-drag-handle{margin-right:8px}
 .program-group.program-drop-before{box-shadow:0 -3px var(--green)}
 .program-group.program-drop-after{box-shadow:0 3px var(--green)}
+
+.db-storage{display:grid;gap:8px;margin-bottom:14px}
+.db-storage progress{height:10px}
+.db-conditions{border:1px solid var(--line);border-radius:8px}
+.db-conditions input[type=checkbox],.db-conditions input[type=radio]{width:auto}
+.db-participants>summary{cursor:pointer;margin-bottom:8px}

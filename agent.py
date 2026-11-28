@@ -122,7 +122,7 @@ def metrics():
         gpu = drm_gpu_usage() or gpu
     model = next((line.partition(":")[2].strip() for line in read("/proc/cpuinfo").splitlines()
                   if line.startswith("model name")), platform.machine())
-    return {"name": platform.node(), "os": platform.platform(), "uptime": duration(), "apiVersion": 10,
+    return {"name": platform.node(), "os": platform.platform(), "uptime": duration(), "apiVersion": 11,
             "cpu": {"usage": cpu_usage(), "name": model, "cores": os.cpu_count(), "load": round(os.getloadavg()[0], 2)},
             "memory": {"total": total, "used": used, "available": available, "free": free, "cached": cached},
             "disk": {"total": disk.f_blocks * disk.f_frsize, "used": used_disk, "available": available_disk,

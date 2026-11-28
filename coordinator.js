@@ -13,28 +13,32 @@ function coordinatorAssigned(pc,program) {
   return coordinatorAssignments.includes(pc.url + '/' + program.id);
 }
 async function refreshCoordinator(force=false) {
-  const pc = coordinatorPc();
-  if (!pc || coordinatorRequest === pc || (!force && Date.now()-coordinatorTime < 10000)) return;
-  coordinatorRequest = pc;
+  if (coordinatorRequest || (!force && Date.now()-coordinatorTime < 10000)) return;
+  const candidates = pcs.filter(pc=>pc.inTopology);
+  const preferred = coordinatorPc();
+  coordinatorRequest = true;
   try {
-    let selected = pc;
-    let data;
-    try {
-      data = await api(pc,'/api/coordinator');
-      if (coordinatorCluster && data.cluster !== coordinatorCluster) throw Error('Ce PC a quitté le cluster.');
-    } catch (initialError) {
-      if (!coordinatorCluster) throw initialError;
-      const alternatives = pcs.filter(other=>other !== pc && other.inTopology);
-      const fallback = await Promise.any(alternatives.map(async other=>{
-        const candidate = await api(other,'/api/coordinator');
-        if (candidate.cluster !== coordinatorCluster) throw Error('Cluster différent.');
-        return {selected:other,data:candidate};
-      })).catch(()=>null);
-      if (!fallback) throw initialError;
-      ({selected,data} = fallback);
+    const choices = (await Promise.all(candidates.map(async pc=>{
+      try { return {pc,data:await api(pc,'/api/coordinator')}; } catch { return null; }
+    }))).filter(Boolean);
+    let selected;
+    if (coordinatorCluster) {
+      const cluster = choices.filter(item=>item.data.cluster===coordinatorCluster);
+      selected = cluster.find(item=>item.pc===preferred && item.pc.control) ||
+        cluster.find(item=>item.pc.control) || cluster.find(item=>item.pc===preferred) || cluster[0];
+    } else {
+      const configured = choices.filter(item=>item.data.cluster || item.data.rules.length);
+      const groups = new Set(configured.map(item=>item.data.cluster || item.pc.url));
+      if (groups.size > 1) throw Error('Plusieurs bases distinctes ont été détectées. Regroupe les règles sur le même cluster.');
+      const eligible = configured.length ? configured : choices.filter(item=>item.data.storage);
+      selected = eligible.find(item=>item.pc===preferred && item.pc.control) ||
+        eligible.find(item=>item.pc.control) || eligible.find(item=>item.pc===preferred) || eligible[0] ||
+        choices.find(item=>item.pc===preferred) || choices.find(item=>item.pc.control) || choices[0];
+      if (preferred && !choices.some(item=>item.pc===preferred) && !selected?.data.cluster) selected = undefined;
     }
-    if (coordinatorPc() !== pc) return;
-    coordinatorHost = selected.url;
+    if (!selected) throw Error(candidates.length ? 'La DB est indisponible. Vérifie les agents et Tailscale.' : 'Ajoute un PC dans Nœuds pour accéder à la DB.');
+    const {pc,data} = selected;
+    coordinatorHost = pc.url;
     coordinatorCluster = data.cluster || '';
     localStorage.setItem('pulsepc.coordinator',coordinatorHost);
     localStorage.setItem('pulsepc.coordinatorCluster',coordinatorCluster);
@@ -42,14 +46,12 @@ async function refreshCoordinator(force=false) {
     coordinatorError = '';
     coordinatorAssignments = data.rules.flatMap(r=>r.config.peers.filter(p=>p.url === r.owner).map(p=>p.url+'/'+p.program));
   } catch(e) {
-    if (coordinatorPc() !== pc) return;
-    coordinatorError = 'Coordinateur indisponible. Vérifie Tailscale et la version de l’agent Debian. '+e.message;
+    coordinatorError = e.message;
     coordinatorData = null; coordinatorAssignments = [];
   } finally {
-    if (coordinatorRequest === pc) {
-      coordinatorRequest = null; coordinatorTime = Date.now();
-      if (panelPc === 'db') drawCoordinator();
-    }
+    coordinatorRequest = false;
+    coordinatorTime = Date.now();
+    if (panelPc === 'db') drawCoordinator();
   }
 }
 function openCoordinator(event) {
@@ -62,37 +64,30 @@ function drawCoordinator() {
   const scrollTop = panel.scrollTop;
   panel.hidden = false;
   q('#topology-panel-title').textContent = 'DB';
-  q('#topology-panel-pc').textContent = coordinatorCluster ? 'Cluster · accès par ' + (pc?.name || 'un nœud') : (pc?.name || 'Choisir le coordinateur');
+  q('#topology-panel-pc').textContent = 'Applications partagées';
   const list = q('#topology-panel-apps');
-  const picker = el('select');
-  picker.setAttribute('aria-label','PC coordinateur');
-  picker.append(new Option('Choisir un PC',''));
-  for (const p of pcs.filter(p=>p.inTopology)) picker.append(new Option(p.name,p.url));
-  picker.value = pc?.url || '';
-  picker.disabled = !!coordinatorData?.rules.length;
-  picker.onchange = ()=>{
-    if (pc && !coordinatorData && !confirm('Les règles de l’ancien coordinateur peuvent encore tourner. As-tu vérifié leur arrêt ?')) {picker.value=pc.url;return;}
-    coordinatorHost = picker.value;
-    coordinatorCluster = '';
-    localStorage.removeItem('pulsepc.coordinatorCluster');
-    localStorage.setItem('pulsepc.coordinator',coordinatorHost);
-    coordinatorData = null; coordinatorAssignments=[]; coordinatorError='';
-    drawCoordinator(); refreshCoordinator(true);
-  };
-  list.replaceChildren(picker);
+  const storage=el('section',undefined,'db-storage');
+  const usage = coordinatorData?.storage;
+  const gb = n=>(n/1e9).toLocaleString('fr-FR',{maximumFractionDigits:2})+' Go';
+  const bar = el('progress');
+  bar.max = usage?.capacity || 1e10;
+  bar.setAttribute('aria-label','Stockage Backblaze');
+  if (usage) bar.value = usage.used;
+  else bar.hidden = true;
+  storage.append(el('strong','Stockage · ' + gb(bar.max)),bar);
+  storage.append(el('small',usage ? gb(usage.used)+' utilisés · '+gb(Math.max(0,usage.capacity-usage.used))+' restants' :
+    'Utilisation indisponible.','muted'));
+  list.replaceChildren(storage);
   if (coordinatorError) list.append(el('p',coordinatorError));
   if (pc && coordinatorData) {
-    const usage = coordinatorData.storage;
-    if (usage) {
-      const bar = el('progress');bar.max=usage.capacity;bar.value=usage.used;
-      const gb = n=>(n/1e9).toLocaleString('fr-FR',{maximumFractionDigits:2})+' Go';
-      list.append(el('p',gb(usage.used)+' utilisés · '+gb(Math.max(0,usage.capacity-usage.used))+' restants'),bar);
-    } else list.append(el('p','Stockage B2 non configuré ou indisponible.','muted'));
     for (const r of coordinatorData.rules) {
       const box=el('article',undefined,'panel'), cfg=r.config;
       const host=cfg.peers.find(p=>p.url===r.owner);
-      const condition={cpu:'CPU ≥ '+cfg.threshold+' %',critical:'État critique',offline:'Perte de signal'}[cfg.trigger];
-      box.append(el('strong',cfg.name),el('p',condition+' pendant '+cfg.minutes+' min · '+host.name),el('p',r.message));
+      const labels={cpu:'CPU ≥ '+cfg.threshold+' %',critical:'État critique',offline:'Perte de signal'};
+      const conditions=(cfg.conditions || [cfg.trigger]).map(id=>labels[id]).filter(Boolean);
+      box.append(el('strong',cfg.name),el('p',host?.name || 'En attente d’un hôte'));
+      if (conditions.length) box.append(el('small',conditions.join(' ou ')+' · '+cfg.minutes+' min','muted'));
+      box.append(el('p',r.message));
       if (cfg.alwaysOn) box.append(el('small','Maintien en marche activé','muted'));
       if (cfg.backupInterval) {
         box.append(el('p',r.checkpoint?.message || 'Première sauvegarde en attente.','muted'));
@@ -126,10 +121,26 @@ function coordinatorEditor(coordinator) {
     Object.assign(input,{type:'number',min:1,max,value,required:true});
     field(parent,label,input);return input;
   }
-  const trigger=menu('Déclencher le relais',[['cpu','CPU élevé'],['critical','État critique'],['offline','PC hors ligne']]);
-  const threshold=number(form,'Seuil CPU (%)',100,100);
-  trigger.onchange=()=>threshold.parentElement.hidden=trigger.value!=='cpu';
-  const minutes=number(form,'Durée continue (minutes)',5,1440);
+  const supportsConditions=(state.get(coordinator.id)?.data?.apiVersion || 0) >= 11;
+  const conditions=el('fieldset',undefined,'db-conditions');
+  conditions.append(el('legend','Conditions de relais'));
+  const triggers = {};
+  for (const [id,label] of [['offline','PC hors ligne'],['cpu','CPU élevé'],['critical','État critique']]) {
+    const input=el('input');
+    input.type=supportsConditions ? 'checkbox' : 'radio';
+    input.name='relay-condition';
+    input.checked=id==='offline';
+    field(conditions,label,input);
+    triggers[id]=input;
+  }
+  const threshold=number(conditions,'Seuil CPU (%)',100,100);
+  const minutes=number(conditions,'Durée avant relais (minutes)',5,1440);
+  function updateConditions() {
+    threshold.parentElement.hidden=!triggers.cpu.checked;
+    minutes.parentElement.hidden=!Object.values(triggers).some(input=>input.checked) && !alwaysOn.checked;
+  }
+  for (const input of Object.values(triggers)) input.onchange=updateConditions;
+  form.append(conditions);
   const mode=menu('Choix du PC de secours',[['priority','Dans l’ordre indiqué'],['free','CPU et RAM les plus libres']]);
   form.append(el('p','Sélectionne le programme sur chaque PC. Priorité 1 pour la source, puis 2, 3… pour les PC de secours.'));
   const backup=el('input');
@@ -138,20 +149,28 @@ function coordinatorEditor(coordinator) {
   const maxAge=number(form,'Âge maximal de la sauvegarde (minutes)',1440,10080);
   const alwaysOn=el('input');
   alwaysOn.type='checkbox';
+  alwaysOn.checked=true;
+  alwaysOn.onchange=updateConditions;
   field(form,'Maintenir cette application en marche',alwaysOn);
   const interval=number(form,'Sauvegarde automatique toutes les X minutes (0 = désactivée)',0,10080);
   interval.min=0;
   alwaysOn.disabled = interval.disabled = (state.get(coordinator.id)?.data?.apiVersion || 0) < 9;
+  if (alwaysOn.disabled) alwaysOn.checked=false;
+  updateConditions();
   if (interval.disabled) form.append(el('p','Mets à jour l’agent du coordinateur pour les sauvegardes périodiques et le maintien en marche.','muted'));
   const rows=[];
+  const participants=el('details',undefined,'db-participants');
+  participants.append(el('summary','Applications installées sur les PC'));
   for(const pc of pcs.filter(p=>p.inTopology && p.control)){
     const section=el('div',undefined,'panel'),program=el('select');
     program.append(new Option('Ignorer ce PC',''));
     for(const item of topologyPrograms(pc)) program.append(new Option(item.name,item.id));
     field(section,pc.name,program);
     const order=number(section,'Priorité',Math.min(rows.length+1,16),16);
-    rows.push({pc,program,order});form.append(section);
+    rows.push({pc,program,order});participants.append(section);
   }
+  participants.open=true;
+  form.append(participants);
   form.append(el('p','Le coordinateur recevra les jetons des PC sélectionnés. Pour une application avec fichiers, configure ses sauvegardes et sa restauration avant d’activer le relais.'));
   const submit=el('button','Activer la règle');submit.type='submit';
   const verify=el('button','Vérifier les PC');
@@ -169,7 +188,9 @@ function coordinatorEditor(coordinator) {
     verify.disabled=submit.disabled=true;
     error.textContent=check ? "Vérification en cours…" : "";
     try{
-      await api(coordinator,'/api/coordinator',{check,name:name.value,trigger:trigger.value,minutes:minutes.valueAsNumber,
+      const enabled=Object.keys(triggers).filter(id=>triggers[id].checked);
+      await api(coordinator,'/api/coordinator',{check,name:name.value,trigger:enabled[0] || 'offline',
+        ...(supportsConditions ? {conditions:enabled} : {}),minutes:minutes.valueAsNumber,
         threshold:threshold.valueAsNumber,mode:mode.value,alwaysOn:alwaysOn.checked,backup:backup.value.trim(),maxAge:maxAge.valueAsNumber,backupInterval:interval.valueAsNumber,peers});
       if (check) error.textContent='Configuration trouvée sur tous les PC sélectionnés.';
       else {q('#program-dialog').close();await refreshCoordinator(true);}

@@ -8,8 +8,8 @@ android {
         applicationId 'fr.pulsepc.app'
         minSdk 29
         targetSdk 34
-        versionCode 21101
-        versionName '2.11.1'
+        versionCode 21200
+        versionName '2.12.0'
     }
     signingConfigs {
         release {

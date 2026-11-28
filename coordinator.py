@@ -160,6 +160,11 @@ class Coordinator:
             minutes, threshold = data.get("minutes"), data.get("threshold")
             if mode not in ("priority","free") or trigger not in ("cpu","critical","offline") or type(minutes)!=int or not 1<=minutes<=1440 or type(threshold)!=int or not 1<=threshold<=100:
                 raise ValueError("Condition ou délai invalide.")
+            conditions = data.get("conditions", [trigger])
+            if not isinstance(conditions,list) or len(conditions)>3 or not all(
+                isinstance(condition,str) and condition in ("offline","critical","cpu") for condition in conditions
+            ) or len(set(conditions)) != len(conditions):
+                raise ValueError("Conditions de relais invalides.")
             used = {(p["url"],p["program"]) for row in db.execute("SELECT config FROM rules") for p in json.loads(row[0])["peers"]}
             if any((p["url"],p["program"]) in used for p in peers):
                 raise ValueError("Ce programme participe déjà à une règle.")
@@ -174,7 +179,7 @@ class Coordinator:
             always_on = data.get("alwaysOn", False)
             if type(always_on) is not bool:
                 raise ValueError("Mode de disponibilité invalide.")
-            cfg = dict(alwaysOn=always_on, backupInterval=interval, backup=key, maxAge=age, name=name.strip(), peers=peers, minutes=minutes, threshold=threshold, trigger=trigger, mode=mode)
+            cfg = dict(conditions=conditions, alwaysOn=always_on, backupInterval=interval, backup=key, maxAge=age, name=name.strip(), peers=peers, minutes=minutes, threshold=threshold, trigger=trigger, mode=mode)
             if verify:
                 self.verify_participants(cfg)
                 if data.get("check") is True:
@@ -238,6 +243,7 @@ class Coordinator:
                     db.execute("INSERT OR REPLACE INTO handoffs VALUES(?,?)", (key,owner))
                 db.execute("UPDATE rules SET phase='starting',owner=?,message=? WHERE id=?", (host,message,key))
 
+        conditions = cfg.get("conditions", [cfg["trigger"]])
         if row["phase"] == "starting":
             if obs and obs[1] == "on":
                 with db:
@@ -260,7 +266,7 @@ class Coordinator:
                         db.execute("INSERT OR REPLACE INTO start_attempts VALUES(?,?)", (key,now))
                     command(source,"/api/action",dict(action="program-start",target=source["program"]))
                     update("Démarrage envoyé. Attente de confirmation.","starting")
-            elif obs is None and (cfg.get("alwaysOn") or cfg["trigger"] == "offline"):
+            elif obs is None and (cfg.get("alwaysOn") or "offline" in conditions):
                 handoff = db.execute("SELECT former_owner FROM handoffs WHERE rule=?", (key,)).fetchone()
                 if handoff:
                     previous = next(p for p in peers if p["url"] == handoff["former_owner"])
@@ -358,13 +364,12 @@ class Coordinator:
             schedule_start("Fichiers restaurés. Démarrage prévu.",dest["url"])
             return
         now = time.time()
-        trigger = cfg["trigger"]
         if obs is None:
-            hit = trigger == "offline" or cfg.get("alwaysOn")
+            hit = "offline" in conditions or cfg.get("alwaysOn")
         else:
             m, status = obs
-            hit = status == "on" and ((trigger == "critical" and m["status"]["level"] == "red") or
-                (trigger == "cpu" and (m["cpu"]["usage"] or 0) >= cfg["threshold"]))
+            hit = status == "on" and (("critical" in conditions and m["status"]["level"] == "red") or
+                ("cpu" in conditions and (m["cpu"]["usage"] or 0) >= cfg["threshold"]))
         if row["phase"] == "watch":
             if not hit:
                 with db:
